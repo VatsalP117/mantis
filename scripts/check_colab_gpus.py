@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
-"""Check Google Colab account GPU entitlement and live single-attempt availability.
+"""Check Google Colab account GPU & TPU entitlement and live single-attempt availability.
 
 Queries `/tun/m/ccu-info` via the official `colab` CLI (`google-colab-cli`) to
-discover all eligible GPU types on the signed-in account, then performs a single
-non-retrying allocation probe (`COLAB_CLI_ASSIGN_RETRIES=0`) for each GPU and
-immediately tears down any allocated runtime so compute-unit spend is negligible.
+discover all eligible GPU and TPU types on the signed-in account, then performs
+a single non-retrying allocation probe (`COLAB_CLI_ASSIGN_RETRIES=0`) for each
+accelerator and immediately tears down any allocated runtime so compute-unit
+spend is negligible.
 
 Usage:
-    python3 scripts/check_colab_gpus.py
+    python3 scripts/check_colab_gpus.py                  # probe all eligible GPUs + TPUs
+    python3 scripts/check_colab_gpus.py --gpus-only      # probe eligible GPUs only
+    python3 scripts/check_colab_gpus.py --tpus-only      # probe eligible TPUs only
+    python3 scripts/check_colab_gpus.py --gpus L4,A100   # probe specific GPUs
+    python3 scripts/check_colab_gpus.py --tpus V6E1      # probe specific TPUs
     python3 scripts/check_colab_gpus.py --entitlement-only
-    python3 scripts/check_colab_gpus.py --gpus L4,A100
     python3 scripts/check_colab_gpus.py --json
 """
 
@@ -28,14 +32,16 @@ from dataclasses import asdict, dataclass
 from typing import Any
 
 
-PREFERRED_ORDER = ["T4", "L4", "A100", "G4", "H100"]
+PREFERRED_GPU_ORDER = ["T4", "L4", "A100", "G4", "H100"]
+PREFERRED_TPU_ORDER = ["V5E1", "V6E1"]
 
 
 @dataclass
 class ProbeResult:
-    gpu: str
+    kind: str  # GPU | TPU
+    accelerator: str
     status: str  # AVAILABLE | UNAVAILABLE | REFUSED | REJECTED | TIMEOUT | ERROR
-    assigned_gpu: str | None
+    assigned: str | None
     http_status: int | None
     elapsed_s: float
     cleaned_up: bool
@@ -64,7 +70,6 @@ def fetch_ccu_info(colab_bin: str) -> dict[str, Any]:
             f"`colab usage` failed (exit {proc.returncode}):\n{proc.stderr.strip() or proc.stdout.strip()}"
         )
 
-    # `colab_cli.client` logs: Response Body: )]}'\n{...json...}
     combined = proc.stderr + "\n" + proc.stdout
     for line in combined.splitlines():
         line = line.strip()
@@ -77,12 +82,14 @@ def fetch_ccu_info(colab_bin: str) -> dict[str, Any]:
 
 
 def _extract_last_http_status(text: str) -> int | None:
-    matches = re.findall(r"Response:\s+(\d{3})\b", text)
+    """Return the HTTP status of the last Request block, or None if it timed out before responding."""
+    last_req_idx = text.rfind("colab_cli.client - DEBUG - Request:")
+    tail = text[last_req_idx:] if last_req_idx != -1 else text
+    matches = re.findall(r"Response:\s+(\d{3})\b", tail)
     return int(matches[-1]) if matches else None
 
 
 def _extract_assigned_accelerator(text: str) -> str | None:
-    # Look for POST /tun/m/assign JSON response body containing "accelerator": "..."
     for line in reversed(text.splitlines()):
         s = line.strip()
         if s.startswith("{") and '"accelerator"' in s:
@@ -109,20 +116,22 @@ def _stop_session(colab_bin: str, session_name: str) -> bool:
         return False
 
 
-def probe_gpu(colab_bin: str, gpu: str, timeout_s: int) -> ProbeResult:
-    """Attempt a single non-retrying allocation for `gpu`, then immediately stop it."""
-    session_name = f"probe-{gpu.lower()}-{uuid.uuid4().hex[:6]}"
+def probe_accelerator(
+    colab_bin: str, kind: str, accelerator: str, timeout_s: int
+) -> ProbeResult:
+    """Attempt a single non-retrying allocation for `accelerator`, then immediately stop it."""
+    flag = "--tpu" if kind == "TPU" else "--gpu"
+    session_name = f"probe-{accelerator.lower()}-{uuid.uuid4().hex[:6]}"
     env = os.environ.copy()
     env["COLAB_CLI_ASSIGN_RETRIES"] = "0"
     env["COLAB_CLI_REQUEST_TIMEOUT"] = str(timeout_s)
 
     t0 = time.monotonic()
-    allocated = False
     cleaned_up = True
 
     try:
         proc = subprocess.run(
-            [colab_bin, "--logtostderr", "new", "-s", session_name, "--gpu", gpu],
+            [colab_bin, "--logtostderr", "new", "-s", session_name, flag, accelerator],
             capture_output=True,
             text=True,
             env=env,
@@ -133,25 +142,29 @@ def probe_gpu(colab_bin: str, gpu: str, timeout_s: int) -> ProbeResult:
         http_status = _extract_last_http_status(combined)
 
         if proc.returncode == 0:
-            allocated = True
-            assigned = _extract_assigned_accelerator(combined) or gpu
+            assigned = _extract_assigned_accelerator(combined) or accelerator
             cleaned_up = _stop_session(colab_bin, session_name)
             detail = "Allocated and released immediately"
-            if assigned.upper() != gpu.upper():
+            if assigned.upper() != accelerator.upper():
                 detail = f"Allocated as {assigned} (downgraded/remapped) and released"
             if not cleaned_up:
                 detail += " [WARNING: stop failed — run `colab sessions`]"
             return ProbeResult(
-                gpu=gpu,
+                kind=kind,
+                accelerator=accelerator,
                 status="AVAILABLE",
-                assigned_gpu=assigned,
+                assigned=assigned,
                 http_status=http_status or 200,
                 elapsed_s=elapsed,
                 cleaned_up=cleaned_up,
                 detail=detail,
             )
 
-        if http_status == 503:
+        if "readtimeout" in combined.lower() or "read timed out" in combined.lower():
+            status = "TIMEOUT"
+            http_status = None
+            detail = f"Request timed out after {timeout_s}s (no backend response)"
+        elif http_status == 503:
             status = "UNAVAILABLE"
             detail = "HTTP 503 Service Unavailable (pool capacity exhausted)"
         elif http_status == 412 or "precondition failed" in combined.lower():
@@ -162,16 +175,18 @@ def probe_gpu(colab_bin: str, gpu: str, timeout_s: int) -> ProbeResult:
             detail = "HTTP 400 Backend rejected accelerator (not entitled)"
         else:
             status = "ERROR"
+            err_text = proc.stderr.strip() or proc.stdout.strip()
             last_err = next(
-                (ln.strip() for ln in reversed(combined.splitlines()) if ln.strip()),
+                (ln.strip() for ln in reversed(err_text.splitlines()) if ln.strip()),
                 f"exit code {proc.returncode}",
             )
             detail = last_err[:140]
 
         return ProbeResult(
-            gpu=gpu,
+            kind=kind,
+            accelerator=accelerator,
             status=status,
-            assigned_gpu=None,
+            assigned=None,
             http_status=http_status,
             elapsed_s=elapsed,
             cleaned_up=True,
@@ -182,35 +197,33 @@ def probe_gpu(colab_bin: str, gpu: str, timeout_s: int) -> ProbeResult:
         elapsed = round(time.monotonic() - t0, 2)
         cleaned_up = _stop_session(colab_bin, session_name)
         return ProbeResult(
-            gpu=gpu,
+            kind=kind,
+            accelerator=accelerator,
             status="TIMEOUT",
-            assigned_gpu=None,
+            assigned=None,
             http_status=None,
             elapsed_s=elapsed,
             cleaned_up=cleaned_up,
             detail=f"Timed out after {timeout_s}s",
         )
     except KeyboardInterrupt:
-        if allocated:
-            _stop_session(colab_bin, session_name)
-        else:
-            # Best-effort cleanup in case allocation completed right as Ctrl-C fired.
-            _stop_session(colab_bin, session_name)
+        _stop_session(colab_bin, session_name)
         raise
 
 
-def _order_gpus(gpus: list[str]) -> list[str]:
-    rank = {name: idx for idx, name in enumerate(PREFERRED_ORDER)}
-    return sorted(gpus, key=lambda g: (rank.get(g.upper(), 999), g.upper()))
+def _order_items(items: list[str], preferred: list[str]) -> list[str]:
+    rank = {name: idx for idx, name in enumerate(preferred)}
+    return sorted(items, key=lambda x: (rank.get(x.upper(), 999), x.upper()))
 
 
 def _print_table(results: list[ProbeResult]) -> None:
-    headers = ("GPU", "STATUS", "ASSIGNED", "HTTP", "TIME", "DETAIL")
+    headers = ("TYPE", "ACCEL", "STATUS", "ASSIGNED", "HTTP", "TIME", "DETAIL")
     rows = [
         (
-            r.gpu,
+            r.kind,
+            r.accelerator,
             r.status,
-            r.assigned_gpu or "-",
+            r.assigned or "-",
             str(r.http_status) if r.http_status is not None else "-",
             f"{r.elapsed_s:.1f}s",
             r.detail,
@@ -230,11 +243,25 @@ def _print_table(results: list[ProbeResult]) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Check Google Colab GPU entitlement and live single-attempt availability."
+        description="Check Google Colab GPU & TPU entitlement and live single-attempt availability."
     )
     parser.add_argument(
         "--gpus",
-        help="Comma-separated subset of GPU types to probe (default: all eligible GPUs).",
+        help="Comma-separated subset of GPU types to probe (e.g. L4,A100).",
+    )
+    parser.add_argument(
+        "--tpus",
+        help="Comma-separated subset of TPU types to probe (e.g. V6E1,V5E1).",
+    )
+    parser.add_argument(
+        "--gpus-only",
+        action="store_true",
+        help="Probe all eligible GPUs only (skip TPUs).",
+    )
+    parser.add_argument(
+        "--tpus-only",
+        action="store_true",
+        help="Probe all eligible TPUs only (skip GPUs).",
     )
     parser.add_argument(
         "--entitlement-only",
@@ -244,8 +271,8 @@ def main() -> int:
     parser.add_argument(
         "--timeout",
         type=int,
-        default=45,
-        help="Per-GPU request timeout in seconds (default: 45).",
+        default=60,
+        help="Per-accelerator request timeout in seconds (default: 60).",
     )
     parser.add_argument(
         "--json",
@@ -258,14 +285,31 @@ def main() -> int:
     colab_bin = _ensure_colab_cli()
     info_before = fetch_ccu_info(colab_bin)
 
-    eligible_gpus: list[str] = _order_gpus(info_before.get("eligibleGpus", []))
+    eligible_gpus: list[str] = _order_items(
+        info_before.get("eligibleGpus", []), PREFERRED_GPU_ORDER
+    )
     ineligible_gpus: list[str] = info_before.get("ineligibleGpus", [])
-    eligible_tpus: list[str] = info_before.get("eligibleTpus", [])
+    eligible_tpus: list[str] = _order_items(
+        info_before.get("eligibleTpus", []), PREFERRED_TPU_ORDER
+    )
 
-    if args.gpus:
-        target_gpus = [g.strip().upper() for g in args.gpus.split(",") if g.strip()]
+    targets: list[tuple[str, str]] = []
+    if args.gpus or args.tpus:
+        if args.gpus:
+            targets.extend(
+                ("GPU", g.strip().upper()) for g in args.gpus.split(",") if g.strip()
+            )
+        if args.tpus:
+            targets.extend(
+                ("TPU", t.strip().upper()) for t in args.tpus.split(",") if t.strip()
+            )
+    elif args.gpus_only:
+        targets.extend(("GPU", g) for g in eligible_gpus)
+    elif args.tpus_only:
+        targets.extend(("TPU", t) for t in eligible_tpus)
     else:
-        target_gpus = eligible_gpus
+        targets.extend(("GPU", g) for g in eligible_gpus)
+        targets.extend(("TPU", t) for t in eligible_tpus)
 
     if not args.as_json:
         print(
@@ -280,11 +324,13 @@ def main() -> int:
     results: list[ProbeResult] = []
     if not args.entitlement_only:
         if not args.as_json:
-            print(f"\nProbing {len(target_gpus)} GPU type(s) (1 attempt each, auto-stop)...\n")
-        for gpu in target_gpus:
+            print(
+                f"\nProbing {len(targets)} accelerator(s) (1 attempt each, auto-stop)...\n"
+            )
+        for kind, acc in targets:
             if not args.as_json:
-                print(f"  -> probing {gpu}...", flush=True)
-            res = probe_gpu(colab_bin, gpu, timeout_s=args.timeout)
+                print(f"  -> probing {kind} {acc}...", flush=True)
+            res = probe_accelerator(colab_bin, kind, acc, timeout_s=args.timeout)
             results.append(res)
 
     info_after = fetch_ccu_info(colab_bin) if results else info_before
