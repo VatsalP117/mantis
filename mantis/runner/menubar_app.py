@@ -328,7 +328,7 @@ def run_menubar_app(
                 if not perms["accessibility"]:
                     missing.append("Accessibility")
                 if not perms["screen_recording"]:
-                    missing.append("Screen")
+                    missing.append("Screen Recording")
                 perm_title = f"Grant {' + '.join(missing)}..."
 
             if self._perm_menu_item is not None:
@@ -336,6 +336,14 @@ def run_menubar_app(
             if self._perm_button is not None:
                 self._perm_button.setTitle_(perm_title)
                 self._perm_button.setEnabled_(not perms["ready_for_live_control"])
+
+            # Always show explicit permission state when not ready so user isn't left guessing
+            if not perms["ready_for_live_control"] and not self.busy:
+                ax_s = "OK" if perms["accessibility"] else "OFF"
+                sr_s = "OK" if perms["screen_recording"] else "OFF"
+                hint = f"Accessibility: {ax_s} | Screen Recording: {sr_s}  —  {self.last_status}"
+                if self._status_label is not None:
+                    self._status_label.setStringValue_(hint)
 
             state = AppKit.NSControlStateValueOn if self.live_mode else AppKit.NSControlStateValueOff
             if self._live_menu_item is not None:
@@ -376,16 +384,16 @@ def run_menubar_app(
             self._sync_menu_labels()
 
         def requestPermissions_(self, _sender: Any) -> None:
-            perms = request_macos_permissions(open_settings=True)
+            perms = request_macos_permissions(open_settings=False)
             if perms["ready_for_live_control"]:
                 self.live_mode = True
-                self.last_status = "Permissions granted! Live Control enabled."
+                self.last_status = "All permissions granted! Live Control enabled."
+            elif not perms["accessibility"]:
+                open_macos_privacy_pane("accessibility")
+                self.last_status = "Step 1/2: Enable Mantis/Python in Accessibility, then click again"
             else:
-                if not perms["accessibility"]:
-                    open_macos_privacy_pane("accessibility")
-                if not perms["screen_recording"]:
-                    open_macos_privacy_pane("screen_recording")
-                self.last_status = "Toggle Mantis ON in Privacy & Security, then Quit & reopen Mantis"
+                open_macos_privacy_pane("screen_recording")
+                self.last_status = "Step 2/2: Enable Mantis/Python in Screen Recording, then Quit & reopen"
             self._sync_menu_labels()
 
         def openOverlays_(self, _sender: Any) -> None:
@@ -473,8 +481,14 @@ def run_menubar_app(
             finally:
                 self.busy = False
                 self.performSelectorOnMainThread_withObject_waitUntilDone_(
-                    "syncUiState:", None, False
+                    "finishCommandUi:", None, False
                 )
+
+        def finishCommandUi_(self, _sender: Any) -> None:
+            self._sync_menu_labels()
+            # Re-show the HUD window after running so Mantis never vanishes behind the MacBook notch
+            if self._panel is not None:
+                self._panel.orderFrontRegardless()
 
     app = AppKit.NSApplication.sharedApplication()
     controller = MantisMenubarController.alloc().initWithConfig_(
