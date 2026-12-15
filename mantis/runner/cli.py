@@ -19,7 +19,7 @@ from PIL import Image
 
 from mantis.mlx.runtime import CoarseToFineMode, MantisMLXPointer
 from mantis.runner.executor import MantisEverydayRunner, TaskExecutionReport
-from mantis.runner.macos_os import check_macos_permissions
+from mantis.runner.macos_os import check_macos_permissions, request_macos_permissions
 from mantis.runner.planner import ActionStep, MLXLocalPlanner, RulePlanner
 from mantis.runner.profile import DEFAULT_PROFILE_PATH, UserProfile
 
@@ -128,6 +128,29 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     return 0 if (metal_ok and bundle_ok) else 1
 
 
+def _cmd_setup(args: argparse.Namespace) -> int:
+    perms = request_macos_permissions(open_settings=not args.no_open)
+    print(json.dumps(perms, indent=2))
+    if perms["ready_for_live_control"]:
+        print("\nAll macOS permissions are granted! You are ready for live control.")
+        return 0
+    print(
+        "\nmacOS registered this app in Privacy & Security. Toggle it ON under "
+        "Accessibility and Screen Recording, then restart your terminal/app."
+    )
+    return 0
+
+
+def _cmd_app(args: argparse.Namespace) -> int:
+    from mantis.runner.menubar_app import run_menubar_app
+
+    return run_menubar_app(
+        bundle_dir=args.bundle,
+        profile_path=args.profile,
+        start_live=not args.dry_run,
+    )
+
+
 def _cmd_click(args: argparse.Namespace) -> int:
     _, runner = _build_runner(args)
     img = Image.open(args.image).convert("RGB") if args.image else None
@@ -223,6 +246,17 @@ def build_parser() -> argparse.ArgumentParser:
     # doctor
     sub.add_parser("doctor", help="Verify Metal GPU, MLX bundle, and macOS permissions")
 
+    # setup
+    p_setup = sub.add_parser(
+        "setup",
+        help="Trigger macOS Accessibility + Screen Recording prompts and open System Settings",
+    )
+    p_setup.add_argument("--no-open", action="store_true", help="Do not auto-open System Settings")
+
+    # app
+    p_app = sub.add_parser("app", help="Launch native macOS menu bar app + Cmd+Shift+M floating HUD")
+    p_app.add_argument("--dry-run", action="store_true", help="Start in safe dry-run overlay mode")
+
     # click
     p_click = sub.add_parser("click", help="Instant 1-step visual click (~240 ms)")
     p_click.add_argument("target", type=str, help="Element description, e.g. 'Export CSV button'")
@@ -268,6 +302,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.command == "doctor":
         return _cmd_doctor(args)
+    if args.command == "setup":
+        return _cmd_setup(args)
+    if args.command == "app":
+        return _cmd_app(args)
     if args.command == "click":
         return _cmd_click(args)
     if args.command == "run":

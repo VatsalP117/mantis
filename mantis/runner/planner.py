@@ -13,10 +13,12 @@ Decomposes everyday macOS natural-language intents into structured `ActionPlan` 
 
 from __future__ import annotations
 
+import functools
 import json
 import re
 import time
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from typing import Any, Literal, Protocol
 
 from mantis.mlx.runtime import CoarseToFineMode
@@ -103,17 +105,100 @@ _APP_ALIASES: dict[str, str] = {
 }
 
 
+@functools.lru_cache(maxsize=1)
+def _installed_macos_apps() -> dict[str, str]:
+    """Map lowercase app names -> exact macOS bundle display names from standard app dirs."""
+    apps: dict[str, str] = {"finder": "Finder"}
+    search_dirs = (
+        Path("/Applications"),
+        Path("/System/Applications"),
+        Path("/System/Applications/Utilities"),
+        Path.home() / "Applications",
+    )
+    for d in search_dirs:
+        if not d.is_dir():
+            continue
+        try:
+            for item in d.iterdir():
+                if item.suffix == ".app":
+                    stem = item.stem
+                    apps.setdefault(stem.lower(), stem)
+        except OSError:
+            continue
+    return apps
+
+
+def _strip_app_filler(raw: str) -> str:
+    cleaned = raw.strip().strip("\"'.,!?;:")
+    cleaned = re.sub(r"^(?:the\s+)", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s+(?:app|application)$", "", cleaned, flags=re.IGNORECASE)
+    return cleaned.strip()
+
+
 def _canonical_app_name(raw: str) -> str:
-    cleaned = raw.strip().strip("\"'")
-    return _APP_ALIASES.get(cleaned.lower(), cleaned)
+    cleaned = _strip_app_filler(raw)
+    low = cleaned.lower()
+    if low in _APP_ALIASES:
+        return _APP_ALIASES[low]
+    installed = _installed_macos_apps()
+    if low in installed:
+        return installed[low]
+    return cleaned
+
+
+def _is_known_app(raw: str) -> bool:
+    cleaned = _strip_app_filler(raw)
+    low = cleaned.lower()
+    if low in _APP_ALIASES or low in {v.lower() for v in _APP_ALIASES.values()}:
+        return True
+    return low in _installed_macos_apps()
+
+
+_POLITE_PREFIX_RE = re.compile(
+    r"^(?:(?:hey\s+)?mantis[\s,]+|please\s+|can\s+you\s+|could\s+you\s+)+",
+    re.IGNORECASE,
+)
+
+# Instant (<20 ms) universal macOS & browser voice shortcuts
+_INSTANT_HOTKEY_PATTERNS: tuple[tuple[re.Pattern[str], tuple[str, ...], str], ...] = (
+    (re.compile(r"^close\s+(?:this\s+|the\s+|current\s+)?tab$", re.I), ("cmd", "w"), "browser:close_tab"),
+    (re.compile(r"^(?:open\s+)?(?:a\s+)?new\s+tab$", re.I), ("cmd", "t"), "browser:new_tab"),
+    (re.compile(r"^reopen\s+(?:the\s+|last\s+)?(?:closed\s+)?tab$", re.I), ("cmd", "shift", "t"), "browser:reopen_tab"),
+    (re.compile(r"^(?:go\s+to\s+|switch\s+to\s+)?next\s+tab$", re.I), ("ctrl", "tab"), "browser:next_tab"),
+    (re.compile(r"^(?:go\s+to\s+|switch\s+to\s+)?(?:previous|prev|last)\s+tab$", re.I), ("ctrl", "shift", "tab"), "browser:prev_tab"),
+    (re.compile(r"^(?:refresh|reload)(?:\s+(?:this\s+|the\s+)?(?:page|tab))?$", re.I), ("cmd", "r"), "browser:refresh"),
+    (re.compile(r"^(?:go\s+)?back$", re.I), ("cmd", "["), "browser:back"),
+    (re.compile(r"^(?:go\s+)?forward$", re.I), ("cmd", "]"), "browser:forward"),
+    (re.compile(r"^zoom\s+in$", re.I), ("cmd", "="), "os:zoom_in"),
+    (re.compile(r"^zoom\s+out$", re.I), ("cmd", "-"), "os:zoom_out"),
+    (re.compile(r"^reset\s+zoom$", re.I), ("cmd", "0"), "os:zoom_reset"),
+    (re.compile(r"^(?:open\s+)?(?:a\s+)?new\s+window$", re.I), ("cmd", "n"), "os:new_window"),
+    (re.compile(r"^close\s+(?:this\s+|the\s+)?window$", re.I), ("cmd", "shift", "w"), "os:close_window"),
+    (re.compile(r"^minimize(?:\s+(?:this\s+|the\s+)?window)?$", re.I), ("cmd", "m"), "os:minimize"),
+    (re.compile(r"^hide\s+(?:this\s+|the\s+)?(?:app|window)$", re.I), ("cmd", "h"), "os:hide_app"),
+    (re.compile(r"^(?:switch|previous|last)\s+app$", re.I), ("cmd", "tab"), "os:switch_app"),
+    (re.compile(r"^(?:open\s+)?spotlight$", re.I), ("cmd", "space"), "os:spotlight"),
+    (re.compile(r"^(?:take\s+(?:a\s+)?)?screenshot$", re.I), ("cmd", "shift", "4"), "os:screenshot"),
+    (re.compile(r"^copy(?:\s+(?:that|this|selection))?$", re.I), ("cmd", "c"), "os:copy"),
+    (re.compile(r"^paste(?:\s+(?:that|this|here))?$", re.I), ("cmd", "v"), "os:paste"),
+    (re.compile(r"^cut(?:\s+(?:that|this))?$", re.I), ("cmd", "x"), "os:cut"),
+    (re.compile(r"^undo(?:\s+that)?$", re.I), ("cmd", "z"), "os:undo"),
+    (re.compile(r"^redo(?:\s+that)?$", re.I), ("cmd", "shift", "z"), "os:redo"),
+    (re.compile(r"^select\s+all$", re.I), ("cmd", "a"), "os:select_all"),
+    (re.compile(r"^save(?:\s+(?:this|file|page|document))?$", re.I), ("cmd", "s"), "os:save"),
+    (re.compile(r"^scroll\s+to\s+(?:the\s+)?top$", re.I), ("cmd", "up"), "os:scroll_top"),
+    (re.compile(r"^scroll\s+to\s+(?:the\s+)?bottom$", re.I), ("cmd", "down"), "os:scroll_bottom"),
+    (re.compile(r"^(?:press|hit)\s+(?:enter|return)$", re.I), ("enter",), "os:enter"),
+    (re.compile(r"^(?:press\s+)?(?:escape|esc)$", re.I), ("escape",), "os:escape"),
+)
 
 
 class RulePlanner:
-    """Zero-RAM (<1 ms) deterministic planner covering all 4 GOAL.md task buckets."""
+    """Zero-RAM (<1 ms) deterministic planner covering all 4 GOAL.md task buckets + voice shortcuts."""
 
     def plan(self, intent: str, *, profile: UserProfile | None = None) -> ActionPlan:
         t0 = time.perf_counter()
-        raw = intent.strip()
+        raw = _POLITE_PREFIX_RE.sub("", intent.strip()).strip().rstrip(".!?;:")
         if not raw:
             raise ValueError("Intent must be non-empty")
 
@@ -121,8 +206,79 @@ class RulePlanner:
         steps: list[ActionStep] = []
         notes = "rule_router"
 
+        # Pattern 0: Instant universal macOS & browser hotkeys (<20 ms)
+        matched_hotkey = None
+        for pat, keys, tag in _INSTANT_HOTKEY_PATTERNS:
+            if pat.match(raw):
+                matched_hotkey = (keys, tag)
+                break
+
+        if matched_hotkey is not None:
+            keys, tag = matched_hotkey
+            steps = [ActionStep(kind="hotkey", keys=keys)]
+            notes = tag
+
+        # Pattern 0b: Quit current app (safety-gated with confirm!)
+        elif re.match(r"^quit\s+(?:this\s+|the\s+)?app$", low):
+            steps = [
+                ActionStep(kind="confirm", reason="Confirm quitting the frontmost application."),
+                ActionStep(kind="hotkey", keys=("cmd", "q")),
+            ]
+            notes = "os:quit_app"
+
+        # Pattern 0c: "go to <domain.com>" / "open <domain.com>"
+        elif (
+            m := re.match(
+                r"^(?:go\s+to|navigate\s+to|open)\s+([a-z0-9.-]+\.(?:com|org|net|io|dev|ai|edu|gov|co|app)(?:/\S*)?)$",
+                raw,
+                flags=re.IGNORECASE,
+            )
+        ):
+            url = m.group(1).strip()
+            if not url.startswith(("http://", "https://")):
+                url = f"https://{url}"
+            steps = [
+                ActionStep(kind="hotkey", keys=("cmd", "l")),
+                ActionStep(kind="wait", seconds=0.1),
+                ActionStep(kind="type", text=url),
+                ActionStep(kind="hotkey", keys=("enter",)),
+            ]
+            notes = "browser:go_to_url"
+
+        # Pattern 0d: "google <query>" / "search for <query>"
+        elif (
+            m := re.match(
+                r"^(?:google|search\s+for|search\s+google\s+for)\s+(.+)$",
+                raw,
+                flags=re.IGNORECASE,
+            )
+        ):
+            query = m.group(1).strip()
+            steps = [
+                ActionStep(kind="hotkey", keys=("cmd", "t")),
+                ActionStep(kind="wait", seconds=0.15),
+                ActionStep(kind="type", text=query),
+                ActionStep(kind="hotkey", keys=("enter",)),
+            ]
+            notes = "browser:web_search"
+
+        # Pattern 0e: "find on page <text>" / "find <text>"
+        elif (
+            m := re.match(
+                r"^find(?:\s+on\s+page)?\s+(.+)$",
+                raw,
+                flags=re.IGNORECASE,
+            )
+        ):
+            steps = [
+                ActionStep(kind="hotkey", keys=("cmd", "f")),
+                ActionStep(kind="wait", seconds=0.1),
+                ActionStep(kind="type", text=m.group(1).strip()),
+            ]
+            notes = "os:find_in_page"
+
         # Pattern 1: Create new Google Sheet / Doc / Slide via instant browser URL shortcut
-        if re.search(r"\b(new|create)\b.*\bgoogle\s+sheet\b", low):
+        elif re.search(r"\b(new|create)\b.*\bgoogle\s+sheet\b", low):
             steps = [
                 ActionStep(kind="open_app", app="Google Chrome"),
                 ActionStep(kind="wait", seconds=0.35),
@@ -222,14 +378,17 @@ class RulePlanner:
             steps.extend(self._parse_action_clauses(rest))
             notes = "app_then_actions"
 
-        # Pattern 6: Standalone "open <App>"
+        # Pattern 6: Standalone "open <App>" (matches any alias OR installed macOS .app, or "<X> app")
         elif (
             m := re.match(
-                r"^(?:open|launch|switch\s+to)\s+([a-z0-9 ._-]+?)$",
+                r"^(?:open|launch|switch\s+to)\s+(.+)$",
                 raw,
                 flags=re.IGNORECASE,
             )
-        ) and _canonical_app_name(m.group(1)).lower() in {v.lower() for v in _APP_ALIASES.values()}:
+        ) and (
+            _is_known_app(m.group(1))
+            or bool(re.search(r"\b(?:app|application)$", m.group(1).strip(), flags=re.IGNORECASE))
+        ):
             steps = [ActionStep(kind="open_app", app=_canonical_app_name(m.group(1)))]
             notes = "open_app_only"
 
@@ -261,21 +420,27 @@ class RulePlanner:
             if idx > 0:
                 out.append(ActionStep(kind="wait", seconds=0.25))
 
-            low = clause.lower()
-            if m := re.match(r"^press\s+([a-z0-9+\- ]+)$", low):
+            clause_clean = clause.strip().rstrip(".!?;:")
+            low = clause_clean.lower()
+
+            # Check if this sub-clause is a universal macOS/browser hotkey (e.g. "open Chrome and close this tab")
+            matched_sub = next((keys for pat, keys, _ in _INSTANT_HOTKEY_PATTERNS if pat.match(clause_clean)), None)
+            if matched_sub is not None:
+                out.append(ActionStep(kind="hotkey", keys=matched_sub))
+            elif m := re.match(r"^press\s+([a-z0-9+\- ]+)$", low):
                 keys = tuple(k.strip() for k in re.split(r"[+\s]+", m.group(1)) if k.strip())
                 out.append(ActionStep(kind="hotkey", keys=keys))
-            elif m := re.match(r"^type\s+[\"']?(.+?)[\"']?$", clause, flags=re.IGNORECASE):
+            elif m := re.match(r"^type\s+[\"']?(.+?)[\"']?$", clause_clean, flags=re.IGNORECASE):
                 out.append(ActionStep(kind="type", text=m.group(1)))
             elif m := re.match(r"^scroll\s+(up|down)(?:\s+(\d+))?$", low):
-                amt = int(m.group(2) or 5)
+                amt = int(m.group(2) or 8)
                 out.append(ActionStep(kind="scroll", scroll_dy=amt if m.group(1) == "up" else -amt))
-            elif m := re.match(r"^double[\s-]?click\s+(.+)$", clause, flags=re.IGNORECASE):
+            elif m := re.match(r"^double[\s-]?click\s+(.+)$", clause_clean, flags=re.IGNORECASE):
                 out.append(ActionStep(kind="click", target=m.group(1).strip(), clicks=2))
-            elif m := re.match(r"^right[\s-]?click\s+(.+)$", clause, flags=re.IGNORECASE):
+            elif m := re.match(r"^right[\s-]?click\s+(.+)$", clause_clean, flags=re.IGNORECASE):
                 out.append(ActionStep(kind="click", target=m.group(1).strip(), button="right"))
             else:
-                out.append(ActionStep(kind="click", target=clause))
+                out.append(ActionStep(kind="click", target=clause_clean))
         return out
 
 

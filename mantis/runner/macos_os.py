@@ -121,6 +121,60 @@ def check_macos_permissions() -> dict[str, Any]:
     }
 
 
+def open_macos_privacy_pane(pane: str = "accessibility") -> None:
+    """Open the exact macOS System Settings Privacy & Security pane directly."""
+    urls = {
+        "accessibility": "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+        "screen_recording": "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
+    }
+    url = urls.get(pane, urls["accessibility"])
+    subprocess.run(["open", url], check=False, capture_output=True)
+
+
+def request_macos_permissions(*, open_settings: bool = True) -> dict[str, Any]:
+    """Trigger native macOS permission prompts so this app appears in System Settings.
+
+    Unlike read-only `check_macos_permissions()`, calling `AXIsProcessTrustedWithOptions`
+    with `kAXTrustedCheckOptionPrompt=True` and `CGRequestScreenCaptureAccess()` registers
+    the running app in Privacy & Security automatically so the user never has to hunt with `+`.
+    """
+    accessibility = False
+    screen_recording = False
+
+    try:
+        import ApplicationServices  # type: ignore[import-not-found]
+
+        if hasattr(ApplicationServices, "AXIsProcessTrustedWithOptions"):
+            opts = {ApplicationServices.kAXTrustedCheckOptionPrompt: True}
+            accessibility = bool(ApplicationServices.AXIsProcessTrustedWithOptions(opts))
+        else:
+            accessibility = bool(ApplicationServices.AXIsProcessTrusted())
+    except Exception:
+        accessibility = False
+
+    try:
+        import Quartz  # type: ignore[import-not-found]
+
+        if hasattr(Quartz, "CGRequestScreenCaptureAccess"):
+            screen_recording = bool(Quartz.CGRequestScreenCaptureAccess())
+        elif hasattr(Quartz, "CGPreflightScreenCaptureAccess"):
+            screen_recording = bool(Quartz.CGPreflightScreenCaptureAccess())
+    except Exception:
+        screen_recording = False
+
+    if open_settings:
+        if not accessibility:
+            open_macos_privacy_pane("accessibility")
+        elif not screen_recording:
+            open_macos_privacy_pane("screen_recording")
+
+    return {
+        "accessibility": accessibility,
+        "screen_recording": screen_recording,
+        "ready_for_live_control": bool(accessibility and screen_recording),
+    }
+
+
 class MacOSBackend(Protocol):
     """Abstract OS backend so Live and Dry-Run/Mock execution share identical logic."""
 
