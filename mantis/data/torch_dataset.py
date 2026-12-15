@@ -120,11 +120,18 @@ class MantisDataCollator:
                         ],
                     }
                 ]
-                texts.append(
-                    self.processor.apply_chat_template(
+                try:
+                    rendered = self.processor.apply_chat_template(
+                        messages,
+                        tokenize=False,
+                        add_generation_prompt=True,
+                        enable_thinking=False,
+                    )
+                except TypeError:
+                    rendered = self.processor.apply_chat_template(
                         messages, tokenize=False, add_generation_prompt=True
                     )
-                )
+                texts.append(rendered)
             encoded = self.processor(
                 text=texts,
                 images=images,
