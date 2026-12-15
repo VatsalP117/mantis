@@ -101,22 +101,29 @@ def run_menubar_app(
             return self
 
         def applicationDidFinishLaunching_(self, _notification: Any) -> None:
-            # Regular app policy so Mantis appears in Dock/Cmd+Tab AND menu bar (never lost behind notch)
-            AppKit.NSApp.setActivationPolicy_(AppKit.NSApplicationActivationPolicyRegular)
-            self._build_status_bar()
-            self._build_floating_panel()
-            self._install_hotkey_monitors()
+            try:
+                # Regular app policy so Mantis appears in Dock/Cmd+Tab AND menu bar (never lost behind notch)
+                AppKit.NSApp.setActivationPolicy_(AppKit.NSApplicationActivationPolicyRegular)
+                self._build_status_bar()
+                self._build_floating_panel()
+                self._install_hotkey_monitors()
 
-            perms = check_macos_permissions()
-            if not perms["ready_for_live_control"]:
-                self.live_mode = False
+                perms = check_macos_permissions()
+                if not perms["ready_for_live_control"]:
+                    self.live_mode = False
 
-            self._sync_menu_labels()
-            # Show the HUD immediately on launch so user gets instant visual feedback
-            self.showPrompt_(None)
+                self._sync_menu_labels()
+                # Show the HUD immediately on launch so user gets instant visual feedback
+                self.showPrompt_(None)
 
-            # Warm up Mantis MLX in background so UI opens instantaneously
-            threading.Thread(target=self._load_model_bg, daemon=True).start()
+                # Warm up Mantis MLX in background so UI opens instantaneously
+                threading.Thread(target=self._load_model_bg, daemon=True).start()
+            except Exception:
+                import traceback
+
+                msg = traceback.format_exc()
+                Path("/tmp/mantis_app_error.log").write_text(msg, encoding="utf-8")
+                print(msg, flush=True)
 
         def applicationShouldHandleReopen_hasVisibleWindows_(
             self, _app: Any, _has_visible: bool
@@ -198,8 +205,7 @@ def run_menubar_app(
             panel.setTitle_("Mantis — Local Visual Pointer (Cmd+Shift+M)")
             panel.setLevel_(AppKit.NSFloatingWindowLevel)
             panel.setCollectionBehavior_(
-                AppKit.NSWindowCollectionBehaviorCanJoinAllSpaces
-                | AppKit.NSWindowCollectionBehaviorMoveToActiveSpace
+                AppKit.NSWindowCollectionBehaviorMoveToActiveSpace
             )
             panel.setHidesOnDeactivate_(False)
 
