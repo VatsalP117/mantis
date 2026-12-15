@@ -1,18 +1,27 @@
-"""Native macOS floating HUD + menu bar app for Mantis.
+"""Invisible background Wispr-Flow-style voice & visual agent for Mantis on macOS.
 
-Zero extra dependencies (uses PyObjC Cocoa/AppKit already in `.venv`):
-- Opens a clean native Mantis window on launch, `Cmd+Shift+M`, or Dock/Spotlight click.
-- Auto-polls macOS Accessibility & Screen Recording permissions every 2s so toggling
-  Accessibility ON in System Settings automatically activates Live Control without
-  even restarting Mantis.
-- Uses normal window level so macOS system permission dialogs are never buried under Mantis.
-- Keeps the trained 6-bit MLX model resident in RAM (~0.82 GB weights, ~245 ms/click)
-  with native `NSAlert` confirmation dialogs on destructive/send/submit actions.
+UX design (zero windows in your way, works over Chrome, Slack, VS Code, fullscreen):
+- Runs invisibly in the background (`NSApplicationActivationPolicyAccessory`).
+- **Hold Right Option (`Right ⌥`)** anywhere on macOS:
+  1. A sleek dark translucent capsule pill appears at the bottom center of your screen
+     with a live 5-bar mic waveform (`Listening...`), NEVER stealing focus from your app.
+  2. Release **Right ⌥**: Mantis transcribes 100% locally on M4 MLX (`whisper-base.en-mlx`,
+     ~65 ms, 0.15 GB) and executes directly on the active app:
+     - OS/browser shortcuts (`"open Finder"`, `"open Maps"`, `"close this tab"`,
+       `"new tab"`, `"refresh"`, `"scroll down"`) finish in ~80–120 ms.
+     - Visual clicks (`"click Export CSV"`, `"turn off Bluetooth"`, `"mute Slack"`)
+       run Mantis 6-bit MLX pointer (~245 ms) -> ~310 ms total.
+  3. Pill briefly confirms (`✓ Close this tab · 82 ms`) and vanishes back to invisible.
+- **Backup silent text bar (`Cmd+Shift+M`):** compact floating input pill when you prefer
+  typing in a quiet room (Enter to run, Esc to hide).
+- **Safety:** native macOS `NSAlert` confirmation before destructive/send/submit actions,
+  and sensitive-app blocklist (`1Password`, `Keychain`, `Mail`, `Messages`).
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import subprocess
 import threading
 import time
@@ -22,6 +31,7 @@ from typing import Any
 from mantis.mlx.runtime import MantisMLXPointer
 from mantis.runner.cli import _resolve_default_bundle
 from mantis.runner.executor import MantisEverydayRunner
+from mantis.runner.hotkey_tap import GlobalHotkeyTap, KEYCODE_RIGHT_OPTION
 from mantis.runner.macos_os import (
     check_macos_permissions,
     open_macos_privacy_pane,
@@ -29,15 +39,18 @@ from mantis.runner.macos_os import (
 )
 from mantis.runner.planner import ActionStep, RulePlanner
 from mantis.runner.profile import DEFAULT_PROFILE_PATH, UserProfile
+from mantis.runner.voice import DEFAULT_STT_MODEL, LocalMLXTranscriber, MicRecorder
 
 
 def run_menubar_app(
     *,
     bundle_dir: Path | None = None,
     profile_path: Path = DEFAULT_PROFILE_PATH,
+    stt_model: str = DEFAULT_STT_MODEL,
     start_live: bool = True,
+    trigger_keycode: int = KEYCODE_RIGHT_OPTION,
 ) -> int:
-    """Launch the native macOS Mantis HUD + menu bar app."""
+    """Launch the invisible background Mantis voice pill + global hold-to-talk daemon."""
     import AppKit  # type: ignore[import-not-found]
     import Foundation  # type: ignore[import-not-found]
     import objc  # type: ignore[import-not-found]
@@ -46,9 +59,9 @@ def run_menubar_app(
     overlay_dir = Path("/tmp/mantis_overlays")
     overlay_dir.mkdir(parents=True, exist_ok=True)
 
-    class _MantisPromptFieldDelegate(Foundation.NSObject):
-        def initWithApp_(self, controller: Any) -> Any:
-            self = objc.super(_MantisPromptFieldDelegate, self).init()
+    class _TextPillDelegate(Foundation.NSObject):
+        def initWithController_(self, controller: Any) -> Any:
+            self = objc.super(_TextPillDelegate, self).init()
             if self is None:
                 return None
             self.controller = controller
@@ -60,68 +73,90 @@ def run_menubar_app(
             sel_name = str(selector)
             if sel_name == "insertNewline:":
                 cmd = str(control.stringValue() or "").strip()
-                self.controller.submitCommand_(cmd)
+                self.controller.submitTextCommand_(cmd)
                 return True
             if sel_name == "cancelOperation:":
-                self.controller.hidePrompt_(None)
+                self.controller.hideTextPill_(None)
                 return True
             return False
 
-    class MantisMenubarController(Foundation.NSObject):
+    class MantisBackgroundAgent(Foundation.NSObject):
         def initWithConfig_(self, cfg: dict[str, Any]) -> Any:
-            self = objc.super(MantisMenubarController, self).init()
+            self = objc.super(MantisBackgroundAgent, self).init()
             if self is None:
                 return None
             self.bundle_dir: Path = cfg["bundle_dir"]
             self.profile_path: Path = cfg["profile_path"]
             self.overlay_dir: Path = cfg["overlay_dir"]
+            self.stt_model_id: str = cfg["stt_model"]
+            self.trigger_keycode: int = int(cfg["trigger_keycode"])
             self.live_mode: bool = bool(cfg["start_live"])
             self._user_set_dry_run: bool = False
+
             self.pointer: MantisMLXPointer | None = None
+            self.transcriber: LocalMLXTranscriber | None = None
             self.runner: MantisEverydayRunner | None = None
-            self.loading: bool = True
+            self.recorder = MicRecorder()
+            self.hotkey_tap: GlobalHotkeyTap | None = None
+
+            self.stt_ready: bool = False
+            self.pointer_ready: bool = False
             self.busy: bool = False
-            self.last_status: str = "Loading Mantis 6-bit MLX (~1s)..."
+            self.last_status: str = "Starting Mantis..."
+            self.last_transcript: str = ""
+            self.last_total_ms: float = 0.0
+
             self._confirm_event = threading.Event()
             self._confirm_result: bool = False
-            self._pending_confirm_payload: dict[str, Any] | None = None
+            self._pending_confirm: dict[str, Any] | None = None
+
             self._status_item = None
             self._status_menu_item = None
             self._perm_menu_item = None
             self._live_menu_item = None
-            self._panel = None
-            self._input_field = None
-            self._perm_label = None
-            self._status_label = None
-            self._live_checkbox = None
-            self._perm_button = None
-            self._field_delegate = None
-            self._global_monitor = None
-            self._local_monitor = None
+
+            # Sleek invisible-by-default bottom voice pill
+            self._voice_pill = None
+            self._pill_dot = None
+            self._pill_label = None
+            self._pill_bars: list[Any] = []
+            self._meter_timer = None
+            self._hide_timer = None
+
+            # Compact Cmd+Shift+M text pill backup
+            self._text_pill = None
+            self._text_field = None
+            self._text_delegate = None
+
             self._perm_timer = None
             return self
 
         def applicationDidFinishLaunching_(self, _notification: Any) -> None:
             try:
-                AppKit.NSApp.setActivationPolicy_(AppKit.NSApplicationActivationPolicyRegular)
+                # Accessory policy: lives invisibly in background (no Dock clutter, never steals focus)
+                AppKit.NSApp.setActivationPolicy_(AppKit.NSApplicationActivationPolicyAccessory)
                 self._build_status_bar()
-                self._build_window()
-                self._install_hotkey_monitors()
+                self._build_voice_pill()
+                self._build_text_pill()
+                self._start_hotkey_tap()
 
                 perms = check_macos_permissions()
                 self.live_mode = bool(perms["ready_for_live_control"]) and not self._user_set_dry_run
+                self._sync_menu_and_telemetry()
 
-                self._sync_ui()
-                self.showPrompt_(None)
+                if not perms["ready_for_live_control"]:
+                    self._show_pill("Permissions needed · Open Mantis menu", dot_color="amber", auto_hide_s=5.0)
+                else:
+                    self._show_pill("Loading Mantis voice + pointer...", dot_color="amber", auto_hide_s=None)
 
-                # Poll permissions every 2s so flipping Accessibility ON activates Live Control automatically
+                # Poll permissions every 2s so enabling Accessibility auto-starts CGEventTap
                 self._perm_timer = (
                     Foundation.NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
                         2.0, self, "pollPermissions:", None, True
                     )
                 )
 
-                threading.Thread(target=self._load_model_bg, daemon=True).start()
+                threading.Thread(target=self._load_models_bg, daemon=True).start()
             except Exception:
                 import traceback
 
@@ -129,19 +164,40 @@ def run_menubar_app(
                 Path("/tmp/mantis_app_error.log").write_text(msg, encoding="utf-8")
                 print(msg, flush=True)
 
-        def applicationShouldHandleReopen_hasVisibleWindows_(
-            self, _app: Any, _has_visible: bool
-        ) -> bool:
-            self.showPrompt_(None)
-            return True
+        def _start_hotkey_tap(self) -> None:
+            if self.hotkey_tap is not None and self.hotkey_tap.active:
+                return
+            tap = GlobalHotkeyTap(
+                on_voice_start=lambda: self.performSelectorOnMainThread_withObject_waitUntilDone_(
+                    "handleVoiceStart:", None, False
+                ),
+                on_voice_stop=lambda: self.performSelectorOnMainThread_withObject_waitUntilDone_(
+                    "handleVoiceStop:", None, False
+                ),
+                on_voice_cancel=lambda: self.performSelectorOnMainThread_withObject_waitUntilDone_(
+                    "handleVoiceCancel:", None, False
+                ),
+                on_text_bar=lambda: self.performSelectorOnMainThread_withObject_waitUntilDone_(
+                    "toggleTextPill:", None, False
+                ),
+                trigger_keycode=self.trigger_keycode,
+            )
+            tap.start()
+            self.hotkey_tap = tap
 
         def pollPermissions_(self, _timer: Any) -> None:
             perms = check_macos_permissions()
+            if perms["accessibility"] and (self.hotkey_tap is None or not self.hotkey_tap.active):
+                self._start_hotkey_tap()
             if perms["ready_for_live_control"] and not self.live_mode and not self._user_set_dry_run:
                 self.live_mode = True
-                if not self.busy and not self.loading:
-                    self.last_status = "Permissions granted! Live Control is ON — try a command."
-            self._sync_ui()
+                if self.stt_ready and self.pointer_ready:
+                    self._show_pill("Mantis live · Hold Right ⌥ to speak", dot_color="green", auto_hide_s=2.5)
+            self._sync_menu_and_telemetry()
+
+        # ------------------------------------------------------------------
+        # UI: Minimal Menu Bar (optional control) + Sleek Bottom Voice Pill
+        # ------------------------------------------------------------------
 
         def _build_status_bar(self) -> None:
             bar = AppKit.NSStatusBar.systemStatusBar()
@@ -149,15 +205,21 @@ def run_menubar_app(
             btn = self._status_item.button()
             if btn is not None:
                 btn.setTitle_("M")
-                btn.setToolTip_("Mantis Local Visual Pointer (Cmd+Shift+M)")
+                btn.setToolTip_("Mantis: Hold Right ⌥ to speak · Cmd+Shift+M to type")
 
             menu = AppKit.NSMenu.alloc().init()
 
-            ask_item = AppKit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
-                "Open Mantis Window  (Cmd+Shift+M)", "showPrompt:", ""
+            hint = AppKit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+                "Hold Right ⌥ anywhere to speak", None, ""
             )
-            ask_item.setTarget_(self)
-            menu.addItem_(ask_item)
+            hint.setEnabled_(False)
+            menu.addItem_(hint)
+
+            type_item = AppKit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+                "Type Command...  (Cmd+Shift+M)", "toggleTextPill:", ""
+            )
+            type_item.setTarget_(self)
+            menu.addItem_(type_item)
 
             menu.addItem_(AppKit.NSMenuItem.separatorItem())
 
@@ -168,7 +230,7 @@ def run_menubar_app(
             menu.addItem_(self._status_menu_item)
 
             self._perm_menu_item = AppKit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
-                "Grant macOS Permissions...", "requestPermissions:", ""
+                "Grant Permissions...", "requestPermissions:", ""
             )
             self._perm_menu_item.setTarget_(self)
             menu.addItem_(self._perm_menu_item)
@@ -181,12 +243,6 @@ def run_menubar_app(
 
             menu.addItem_(AppKit.NSMenuItem.separatorItem())
 
-            open_overlays = AppKit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
-                "Open Dry-Run Overlays Folder", "openOverlays:", ""
-            )
-            open_overlays.setTarget_(self)
-            menu.addItem_(open_overlays)
-
             quit_item = AppKit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
                 "Quit Mantis", "quitApp:", "q"
             )
@@ -195,114 +251,246 @@ def run_menubar_app(
 
             self._status_item.setMenu_(menu)
 
-        def _build_window(self) -> None:
-            width, height = 620.0, 174.0
+        def _build_voice_pill(self) -> None:
+            width, height = 340.0, 44.0
             screen = AppKit.NSScreen.mainScreen()
             frame = screen.visibleFrame() if screen else Foundation.NSMakeRect(0, 0, 1440, 900)
             x = frame.origin.x + (frame.size.width - width) / 2.0
-            y = frame.origin.y + frame.size.height * 0.66
+            y = frame.origin.y + 24.0
 
             style = (
-                AppKit.NSWindowStyleMaskTitled
-                | AppKit.NSWindowStyleMaskClosable
-                | AppKit.NSWindowStyleMaskMiniaturizable
+                AppKit.NSWindowStyleMaskBorderless
+                | AppKit.NSWindowStyleMaskNonactivatingPanel
             )
-            win = AppKit.NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(
+            pill = AppKit.NSPanel.alloc().initWithContentRect_styleMask_backing_defer_(
                 Foundation.NSMakeRect(x, y, width, height),
                 style,
                 AppKit.NSBackingStoreBuffered,
                 False,
             )
-            win.setTitle_("Mantis — Local Visual Pointer (Cmd+Shift+M)")
-            # Normal level so macOS permission dialogs are never buried underneath Mantis
-            win.setLevel_(AppKit.NSNormalWindowLevel)
-            win.setCollectionBehavior_(AppKit.NSWindowCollectionBehaviorMoveToActiveSpace)
-            win.setReleasedWhenClosed_(False)
+            pill.setOpaque_(False)
+            pill.setBackgroundColor_(AppKit.NSColor.clearColor())
+            pill.setHasShadow_(True)
+            pill.setIgnoresMouseEvents_(True)
+            pill.setHidesOnDeactivate_(False)
+            pill.setLevel_(AppKit.NSStatusWindowLevel)
+            # Visible over all apps & fullscreen Spaces WITHOUT conflicting MoveToActiveSpace
+            pill.setCollectionBehavior_(
+                AppKit.NSWindowCollectionBehaviorCanJoinAllSpaces
+                | AppKit.NSWindowCollectionBehaviorFullScreenAuxiliary
+                | AppKit.NSWindowCollectionBehaviorStationary
+            )
 
-            content = win.contentView()
+            bg = AppKit.NSView.alloc().initWithFrame_(Foundation.NSMakeRect(0, 0, width, height))
+            bg.setWantsLayer_(True)
+            layer = bg.layer()
+            layer.setCornerRadius_(height / 2.0)
+            layer.setBackgroundColor_(
+                AppKit.NSColor.colorWithCalibratedRed_green_blue_alpha_(0.08, 0.09, 0.11, 0.92).CGColor()
+            )
+            layer.setBorderWidth_(1.0)
+            layer.setBorderColor_(
+                AppKit.NSColor.colorWithCalibratedWhite_alpha_(1.0, 0.14).CGColor()
+            )
 
-            # Row 1: Command input + Run button
+            # Status dot
+            dot = AppKit.NSView.alloc().initWithFrame_(Foundation.NSMakeRect(16.0, 17.0, 10.0, 10.0))
+            dot.setWantsLayer_(True)
+            dot.layer().setCornerRadius_(5.0)
+            dot.layer().setBackgroundColor_(
+                AppKit.NSColor.colorWithCalibratedRed_green_blue_alpha_(0.20, 0.85, 0.45, 1.0).CGColor()
+            )
+            bg.addSubview_(dot)
+
+            # 5 live audio level bars (hidden when not recording)
+            bars: list[Any] = []
+            for i in range(5):
+                bar_v = AppKit.NSView.alloc().initWithFrame_(
+                    Foundation.NSMakeRect(34.0 + i * 6.0, 18.0, 3.5, 8.0)
+                )
+                bar_v.setWantsLayer_(True)
+                bar_v.layer().setCornerRadius_(1.75)
+                bar_v.layer().setBackgroundColor_(
+                    AppKit.NSColor.colorWithCalibratedRed_green_blue_alpha_(0.28, 0.90, 0.56, 0.95).CGColor()
+                )
+                bar_v.setHidden_(True)
+                bg.addSubview_(bar_v)
+                bars.append(bar_v)
+
+            # Pill text label
+            lbl = AppKit.NSTextField.labelWithString_("Mantis")
+            lbl.setFrame_(Foundation.NSMakeRect(36.0, 11.0, width - 52.0, 22.0))
+            lbl.setFont_(AppKit.NSFont.systemFontOfSize_weight_(13.0, AppKit.NSFontWeightMedium))
+            lbl.setTextColor_(AppKit.NSColor.colorWithCalibratedWhite_alpha_(0.96, 1.0))
+            lbl.setLineBreakMode_(AppKit.NSLineBreakByTruncatingTail)
+            bg.addSubview_(lbl)
+
+            pill.setContentView_(bg)
+            self._voice_pill = pill
+            self._pill_dot = dot
+            self._pill_label = lbl
+            self._pill_bars = bars
+
+        def _build_text_pill(self) -> None:
+            width, height = 500.0, 50.0
+            screen = AppKit.NSScreen.mainScreen()
+            frame = screen.visibleFrame() if screen else Foundation.NSMakeRect(0, 0, 1440, 900)
+            x = frame.origin.x + (frame.size.width - width) / 2.0
+            y = frame.origin.y + frame.size.height * 0.72
+
+            style = AppKit.NSWindowStyleMaskBorderless | AppKit.NSWindowStyleMaskNonactivatingPanel
+            panel = AppKit.NSPanel.alloc().initWithContentRect_styleMask_backing_defer_(
+                Foundation.NSMakeRect(x, y, width, height),
+                style,
+                AppKit.NSBackingStoreBuffered,
+                False,
+            )
+            panel.setOpaque_(False)
+            panel.setBackgroundColor_(AppKit.NSColor.clearColor())
+            panel.setHasShadow_(True)
+            panel.setLevel_(AppKit.NSFloatingWindowLevel)
+            panel.setCollectionBehavior_(
+                AppKit.NSWindowCollectionBehaviorCanJoinAllSpaces
+                | AppKit.NSWindowCollectionBehaviorFullScreenAuxiliary
+            )
+
+            bg = AppKit.NSView.alloc().initWithFrame_(Foundation.NSMakeRect(0, 0, width, height))
+            bg.setWantsLayer_(True)
+            bg.layer().setCornerRadius_(14.0)
+            bg.layer().setBackgroundColor_(
+                AppKit.NSColor.colorWithCalibratedRed_green_blue_alpha_(0.10, 0.11, 0.13, 0.96).CGColor()
+            )
+            bg.layer().setBorderWidth_(1.0)
+            bg.layer().setBorderColor_(
+                AppKit.NSColor.colorWithCalibratedWhite_alpha_(1.0, 0.18).CGColor()
+            )
+
             field = AppKit.NSTextField.alloc().initWithFrame_(
-                Foundation.NSMakeRect(16.0, 122.0, width - 116.0, 32.0)
+                Foundation.NSMakeRect(16.0, 10.0, width - 32.0, 30.0)
             )
-            field.setPlaceholderString_(
-                "Try: 'open Finder', 'open System Settings and turn off Bluetooth', 'click: Search'"
+            field.setPlaceholderString_("Mantis · Type command (Enter to run, Esc to close)")
+            field.setFont_(AppKit.NSFont.systemFontOfSize_(15.0))
+            field.setDrawsBackground_(False)
+            field.setBordered_(False)
+            field.setFocusRingType_(AppKit.NSFocusRingTypeNone)
+            field.setTextColor_(AppKit.NSColor.whiteColor())
+            self._text_delegate = _TextPillDelegate.alloc().initWithController_(self)
+            field.setDelegate_(self._text_delegate)
+            bg.addSubview_(field)
+
+            panel.setContentView_(bg)
+            self._text_pill = panel
+            self._text_field = field
+
+        def _position_voice_pill_on_active_screen(self) -> None:
+            if self._voice_pill is None:
+                return
+            # Center on whichever display the mouse cursor is currently on
+            mouse_pt = AppKit.NSEvent.mouseLocation()
+            target_screen = AppKit.NSScreen.mainScreen()
+            for scr in AppKit.NSScreen.screens() or []:
+                if Foundation.NSPointInRect(mouse_pt, scr.frame()):
+                    target_screen = scr
+                    break
+            if target_screen is None:
+                return
+            vf = target_screen.visibleFrame()
+            pf = self._voice_pill.frame()
+            x = vf.origin.x + (vf.size.width - pf.size.width) / 2.0
+            y = vf.origin.y + 24.0
+            self._voice_pill.setFrameOrigin_(Foundation.NSMakePoint(x, y))
+
+        def _set_pill_dot_color(self, color_name: str) -> None:
+            if self._pill_dot is None:
+                return
+            palette = {
+                "green": (0.20, 0.88, 0.48),
+                "amber": (0.98, 0.72, 0.22),
+                "red": (0.95, 0.34, 0.34),
+                "blue": (0.32, 0.68, 1.00),
+            }
+            r, g, b = palette.get(color_name, palette["green"])
+            self._pill_dot.layer().setBackgroundColor_(
+                AppKit.NSColor.colorWithCalibratedRed_green_blue_alpha_(r, g, b, 1.0).CGColor()
             )
-            field.setFont_(AppKit.NSFont.systemFontOfSize_(14.0))
-            field.setBezeled_(True)
-            field.setBezelStyle_(AppKit.NSTextFieldRoundedBezel)
-            self._field_delegate = _MantisPromptFieldDelegate.alloc().initWithApp_(self)
-            field.setDelegate_(self._field_delegate)
-            content.addSubview_(field)
 
-            run_btn = AppKit.NSButton.alloc().initWithFrame_(
-                Foundation.NSMakeRect(width - 92.0, 121.0, 76.0, 34.0)
-            )
-            run_btn.setTitle_("Run")
-            run_btn.setBezelStyle_(AppKit.NSBezelStyleRounded)
-            run_btn.setKeyEquivalent_("\r")
-            run_btn.setTarget_(self)
-            run_btn.setAction_("runFromButton:")
-            content.addSubview_(run_btn)
+        def _show_pill(
+            self,
+            text: str,
+            *,
+            dot_color: str = "green",
+            show_bars: bool = False,
+            auto_hide_s: float | None = 1.6,
+        ) -> None:
+            if self._hide_timer is not None:
+                self._hide_timer.invalidate()
+                self._hide_timer = None
+            if self._voice_pill is None or self._pill_label is None:
+                return
 
-            # Row 2: Live Control checkbox + Grant Permissions button
-            live_cb = AppKit.NSButton.checkboxWithTitle_target_action_(
-                "Live Control (unchecked = safe Dry-Run preview)", self, "toggleLiveMode:"
-            )
-            live_cb.setFrame_(Foundation.NSMakeRect(16.0, 78.0, 360.0, 24.0))
-            content.addSubview_(live_cb)
+            self._position_voice_pill_on_active_screen()
+            self._set_pill_dot_color(dot_color)
+            for b in self._pill_bars:
+                b.setHidden_(not show_bars)
 
-            perm_btn = AppKit.NSButton.alloc().initWithFrame_(
-                Foundation.NSMakeRect(width - 210.0, 74.0, 194.0, 30.0)
-            )
-            perm_btn.setTitle_("Grant Permissions...")
-            perm_btn.setBezelStyle_(AppKit.NSBezelStyleRounded)
-            perm_btn.setTarget_(self)
-            perm_btn.setAction_("requestPermissions:")
-            content.addSubview_(perm_btn)
+            label_x = 70.0 if show_bars else 34.0
+            width = float(self._voice_pill.frame().size.width)
+            self._pill_label.setFrame_(Foundation.NSMakeRect(label_x, 11.0, width - label_x - 16.0, 22.0))
+            self._pill_label.setStringValue_(text)
+            # orderFrontRegardless never steals focus from Chrome/Slack/VS Code
+            self._voice_pill.orderFrontRegardless()
 
-            # Row 3: Dedicated Permissions status line
-            perm_lbl = AppKit.NSTextField.labelWithString_("")
-            perm_lbl.setFrame_(Foundation.NSMakeRect(18.0, 44.0, width - 36.0, 20.0))
-            perm_lbl.setFont_(AppKit.NSFont.systemFontOfSize_(12.0))
-            perm_lbl.setTextColor_(AppKit.NSColor.secondaryLabelColor())
-            content.addSubview_(perm_lbl)
-
-            # Row 4: Dedicated Command / Model result line (never overwritten by permission hint)
-            status_lbl = AppKit.NSTextField.labelWithString_(self.last_status)
-            status_lbl.setFrame_(Foundation.NSMakeRect(18.0, 16.0, width - 36.0, 22.0))
-            status_lbl.setFont_(AppKit.NSFont.boldSystemFontOfSize_(12.5))
-            content.addSubview_(status_lbl)
-
-            self._panel = win
-            self._input_field = field
-            self._perm_label = perm_lbl
-            self._status_label = status_lbl
-            self._live_checkbox = live_cb
-            self._perm_button = perm_btn
-
-        def _install_hotkey_monitors(self) -> None:
-            mask = AppKit.NSEventMaskKeyDown
-
-            def _handle_event(event: Any) -> Any:
-                flags = int(event.modifierFlags())
-                want = int(AppKit.NSEventModifierFlagCommand | AppKit.NSEventModifierFlagShift)
-                if (flags & want) == want and int(event.keyCode()) == 46:
-                    self.performSelectorOnMainThread_withObject_waitUntilDone_(
-                        "showPrompt:", None, False
+            if auto_hide_s is not None and auto_hide_s > 0:
+                self._hide_timer = (
+                    Foundation.NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
+                        float(auto_hide_s), self, "hideVoicePill:", None, False
                     )
-                    return None
-                return event
+                )
 
-            self._global_monitor = AppKit.NSEvent.addGlobalMonitorForEventsMatchingMask_handler_(
-                mask, _handle_event
-            )
-            self._local_monitor = AppKit.NSEvent.addLocalMonitorForEventsMatchingMask_handler_(
-                mask, _handle_event
+        def hideVoicePill_(self, _sender: Any) -> None:
+            if self._hide_timer is not None:
+                self._hide_timer.invalidate()
+                self._hide_timer = None
+            if self._voice_pill is not None:
+                self._voice_pill.orderOut_(None)
+
+        def _start_meter_timer(self) -> None:
+            self._stop_meter_timer()
+            self._meter_timer = (
+                Foundation.NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
+                    0.05, self, "updateMicBars:", None, True
+                )
             )
 
-        def _load_model_bg(self) -> None:
+        def _stop_meter_timer(self) -> None:
+            if self._meter_timer is not None:
+                self._meter_timer.invalidate()
+                self._meter_timer = None
+
+        def updateMicBars_(self, _timer: Any) -> None:
+            lvl = self.recorder.current_level
+            # Subtle wave across the 5 bars
+            t = time.monotonic() * 10.0
+            weights = (0.55, 0.85, 1.0, 0.80, 0.50)
+            for idx, (bar, w) in enumerate(zip(self._pill_bars, weights)):
+                pulse = 0.25 + 0.75 * abs(((t + idx * 0.9) % 2.0) - 1.0)
+                h = max(4.0, min(22.0, 4.0 + lvl * 20.0 * w * pulse))
+                y = (44.0 - h) / 2.0
+                bar.setFrame_(Foundation.NSMakeRect(34.0 + idx * 6.0, y, 3.5, h))
+
+        # ------------------------------------------------------------------
+        # Background Model Loading (Local MLX Whisper + Mantis 6-bit Pointer)
+        # ------------------------------------------------------------------
+
+        def _load_models_bg(self) -> None:
             try:
+                # 1. Load tiny 150 MB local MLX Whisper first (~1.5s) so OS voice commands work fast
+                transcriber = LocalMLXTranscriber(self.stt_model_id)
+                transcriber.warmup()
+                self.transcriber = transcriber
+                self.stt_ready = True
+
+                # 2. Load Mantis 6-bit visual pointer (~0.82 GB)
                 pointer = MantisMLXPointer(self.bundle_dir)
                 pointer.warmup()
                 profile = UserProfile.load(self.profile_path)
@@ -313,99 +501,288 @@ def run_menubar_app(
                 )
                 self.pointer = pointer
                 self.runner = runner
-                self.loading = False
+                self.pointer_ready = True
+
                 mem = pointer.memory_stats()
                 self.last_status = (
-                    f"Ready · {self.bundle_dir.name} ({mem['weights_active_gb']:.2f} GB) · ~245 ms/click"
+                    f"Ready · {self.bundle_dir.name} ({mem['weights_active_gb']:.2f} GB) + Whisper base.en"
+                )
+                self.performSelectorOnMainThread_withObject_waitUntilDone_(
+                    "onModelsReady:", None, False
                 )
             except Exception as exc:
-                self.loading = False
                 self.last_status = f"Load error: {type(exc).__name__}: {exc}"
-            self.performSelectorOnMainThread_withObject_waitUntilDone_(
-                "syncUiState:", None, False
+                self.performSelectorOnMainThread_withObject_waitUntilDone_(
+                    "onModelError:", self.last_status, False
+                )
+
+        def onModelsReady_(self, _sender: Any) -> None:
+            self._sync_menu_and_telemetry()
+            perms = check_macos_permissions()
+            if perms["ready_for_live_control"]:
+                self._show_pill("Mantis ready · Hold Right ⌥ to speak", dot_color="green", auto_hide_s=2.4)
+            else:
+                self._show_pill("Mantis ready (Dry-Run) · Hold Right ⌥", dot_color="amber", auto_hide_s=3.0)
+
+        def onModelError_(self, msg: str) -> None:
+            self._sync_menu_and_telemetry()
+            self._show_pill(str(msg)[:48], dot_color="red", auto_hide_s=4.0)
+
+        # ------------------------------------------------------------------
+        # Hold-to-Talk Voice Pipeline (Right Option)
+        # ------------------------------------------------------------------
+
+        def handleVoiceStart_(self, _sender: Any) -> None:
+            if self.busy:
+                return
+            if not self.stt_ready:
+                self._show_pill("Loading local voice model...", dot_color="amber", auto_hide_s=1.2)
+                return
+            try:
+                self.recorder.start()
+                self._start_meter_timer()
+                self._show_pill("Listening...", dot_color="green", show_bars=True, auto_hide_s=None)
+            except Exception as exc:
+                self._stop_meter_timer()
+                self.last_status = f"Mic error: {type(exc).__name__}: {exc}"
+                self._sync_menu_and_telemetry()
+                self._show_pill("Mic permission needed — check Settings", dot_color="red", auto_hide_s=3.0)
+
+        def handleVoiceCancel_(self, _sender: Any) -> None:
+            self._stop_meter_timer()
+            if self.recorder.is_recording:
+                self.recorder.stop()
+            self.hideVoicePill_(None)
+
+        def handleVoiceStop_(self, _sender: Any) -> None:
+            self._stop_meter_timer()
+            if not self.recorder.is_recording:
+                return
+            audio = self.recorder.stop()
+            if self.busy or self.transcriber is None:
+                self.hideVoicePill_(None)
+                return
+            self.busy = True
+            self._show_pill("Thinking...", dot_color="amber", show_bars=False, auto_hide_s=None)
+            threading.Thread(target=self._transcribe_and_execute_bg, args=(audio,), daemon=True).start()
+
+        def _transcribe_and_execute_bg(self, audio: Any) -> None:
+            assert self.transcriber is not None
+            try:
+                t_all0 = time.perf_counter()
+                tr = self.transcriber.transcribe(audio)
+                if tr.filtered_as_silence or not tr.text:
+                    self.performSelectorOnMainThread_withObject_waitUntilDone_(
+                        "hideVoicePill:", None, False
+                    )
+                    return
+
+                cmd = tr.text
+                self.last_transcript = cmd
+                self.performSelectorOnMainThread_withObject_waitUntilDone_(
+                    "showHeardPill:", cmd, False
+                )
+
+                self._execute_command_inner(cmd, stt_ms=tr.latency_ms, t_all0=t_all0)
+            except Exception as exc:
+                self.last_status = f"Error: {type(exc).__name__}: {exc}"
+                self.performSelectorOnMainThread_withObject_waitUntilDone_(
+                    "showResultPill:", {"text": self.last_status[:48], "color": "red"}, False
+                )
+            finally:
+                self.busy = False
+                self.performSelectorOnMainThread_withObject_waitUntilDone_(
+                    "syncMenuMain:", None, False
+                )
+
+        def showHeardPill_(self, text: str) -> None:
+            self._show_pill(f"“{str(text)[:36]}”", dot_color="blue", show_bars=False, auto_hide_s=None)
+
+        def showResultPill_(self, payload: dict[str, str]) -> None:
+            self._show_pill(
+                payload.get("text", "Done"),
+                dot_color=payload.get("color", "green"),
+                show_bars=False,
+                auto_hide_s=1.8,
             )
 
-        def syncUiState_(self, _sender: Any) -> None:
-            self._sync_ui()
+        # ------------------------------------------------------------------
+        # Silent Text Pill Backup (Cmd+Shift+M)
+        # ------------------------------------------------------------------
 
-        def _sync_ui(self) -> None:
+        def toggleTextPill_(self, _sender: Any) -> None:
+            if self._text_pill is None or self._text_field is None:
+                return
+            if self._text_pill.isVisible():
+                self._text_pill.orderOut_(None)
+                return
+            self._text_field.setStringValue_("")
+            AppKit.NSApp.activateIgnoringOtherApps_(True)
+            self._text_pill.makeKeyAndOrderFront_(None)
+            self._text_pill.makeFirstResponder_(self._text_field)
+
+        def hideTextPill_(self, _sender: Any) -> None:
+            if self._text_pill is not None:
+                self._text_pill.orderOut_(None)
+
+        def submitTextCommand_(self, cmd: str) -> None:
+            self.hideTextPill_(None)
+            if not cmd or self.busy:
+                return
+            self.busy = True
+            self._show_pill(f"“{cmd[:36]}”", dot_color="blue", auto_hide_s=None)
+            threading.Thread(target=self._run_text_cmd_bg, args=(cmd,), daemon=True).start()
+
+        def _run_text_cmd_bg(self, cmd: str) -> None:
+            try:
+                # Let previous app regain focus after text pill hides
+                time.sleep(0.14)
+                self._execute_command_inner(cmd, stt_ms=0.0, t_all0=time.perf_counter())
+            except Exception as exc:
+                self.last_status = f"Error: {type(exc).__name__}: {exc}"
+                self.performSelectorOnMainThread_withObject_waitUntilDone_(
+                    "showResultPill:", {"text": self.last_status[:48], "color": "red"}, False
+                )
+            finally:
+                self.busy = False
+                self.performSelectorOnMainThread_withObject_waitUntilDone_(
+                    "syncMenuMain:", None, False
+                )
+
+        # ------------------------------------------------------------------
+        # Shared Command Execution (OS Primitives <20ms + Mantis MLX ~245ms)
+        # ------------------------------------------------------------------
+
+        def _execute_command_inner(self, cmd: str, *, stt_ms: float, t_all0: float) -> None:
+            if self.runner is None:
+                # Pointer still loading — allow instant OS-only commands (open app / hotkey) anyway!
+                from mantis.runner.executor import MantisEverydayRunner
+
+                plan = RulePlanner().plan(cmd)
+                needs_vision = any(s.kind in ("click", "fill_field") for s in plan.steps)
+                if needs_vision:
+                    self.performSelectorOnMainThread_withObject_waitUntilDone_(
+                        "showResultPill:",
+                        {"text": "Visual pointer warming up (~1s)...", "color": "amber"},
+                        False,
+                    )
+                    return
+                temp_runner = MantisEverydayRunner(pointer=None)  # type: ignore[arg-type]
+                rep = temp_runner.execute_plan(
+                    plan,
+                    dry_run=not self.live_mode,
+                    confirm_fn=self._confirm_on_main_thread if self.live_mode else None,
+                )
+            else:
+                dry_run = not self.live_mode
+                confirm_cb = self._confirm_on_main_thread if not dry_run else None
+                # Hide bottom pill before visual screenshot steps so it never covers bottom buttons
+                preview_plan = RulePlanner().plan(cmd)
+                if cmd.lower().startswith("click:") or any(
+                    s.kind in ("click", "fill_field") for s in preview_plan.steps
+                ):
+                    self.performSelectorOnMainThread_withObject_waitUntilDone_(
+                        "hideVoicePill:", None, True
+                    )
+                    time.sleep(0.05)
+
+                if cmd.lower().startswith("click:"):
+                    target = cmd.split(":", 1)[1].strip()
+                    overlay = self.overlay_dir / "last_click.png" if dry_run else None
+                    rep = self.runner.click_anything(
+                        target,
+                        dry_run=dry_run,
+                        coarse_to_fine="off",
+                        overlay_path=overlay,
+                        confirm_fn=confirm_cb,
+                    )
+                else:
+                    rep = self.runner.run_task(
+                        cmd,
+                        dry_run=dry_run,
+                        overlay_dir=self.overlay_dir if dry_run else None,
+                        confirm_fn=confirm_cb,
+                    )
+
+            total_ms = round((time.perf_counter() - t_all0) * 1000.0, 0)
+            self.last_total_ms = total_ms
+            if rep.succeeded:
+                prefix = "✓" if self.live_mode else "Dry-Run:"
+                pill_text = f"{prefix} {cmd[:28]} · {total_ms:.0f} ms"
+                self.last_status = pill_text
+                color = "green" if self.live_mode else "amber"
+            else:
+                reason = rep.steps[-1].detail if rep.steps else "Stopped"
+                pill_text = f"✗ {reason[:42]}"
+                self.last_status = pill_text
+                color = "red"
+
+            self.performSelectorOnMainThread_withObject_waitUntilDone_(
+                "showResultPill:", {"text": pill_text, "color": color}, False
+            )
+
+            if not self.live_mode:
+                overlays = [s.overlay_path for s in rep.steps if s.overlay_path]
+                if overlays:
+                    subprocess.run(["open", overlays[-1]], check=False)
+
+        # ------------------------------------------------------------------
+        # Menu Actions, Native Safety Gate & Telemetry
+        # ------------------------------------------------------------------
+
+        def syncMenuMain_(self, _sender: Any) -> None:
+            self._sync_menu_and_telemetry()
+
+        def _sync_menu_and_telemetry(self) -> None:
             perms = check_macos_permissions()
             ax_ok = bool(perms["accessibility"])
             sr_ok = bool(perms["screen_recording"])
             ready = bool(perms["ready_for_live_control"])
-            try:
-                import json
+            tap_ok = bool(self.hotkey_tap is not None and self.hotkey_tap.active)
 
+            if self._status_menu_item is not None:
+                self._status_menu_item.setTitle_(self.last_status[:60])
+            if self._perm_menu_item is not None:
+                if ready:
+                    self._perm_menu_item.setTitle_("Permissions: Accessibility + Screen OK")
+                else:
+                    missing = []
+                    if not ax_ok:
+                        missing.append("Accessibility")
+                    if not sr_ok:
+                        missing.append("Screen Recording")
+                    self._perm_menu_item.setTitle_(f"Grant {' + '.join(missing)}...")
+            if self._live_menu_item is not None:
+                self._live_menu_item.setState_(
+                    AppKit.NSControlStateValueOn if self.live_mode else AppKit.NSControlStateValueOff
+                )
+
+            try:
                 Path("/tmp/mantis_live_status.json").write_text(
                     json.dumps(
                         {
+                            "mode": "invisible_voice_pill",
+                            "hotkey": "Hold Right Option (backup: Cmd+Shift+M)",
+                            "hotkey_tap_active": tap_ok,
+                            "hotkey_tap_error": self.hotkey_tap.error if self.hotkey_tap else None,
                             "accessibility": ax_ok,
                             "screen_recording": sr_ok,
                             "ready_for_live_control": ready,
                             "live_mode": self.live_mode,
+                            "stt_ready": self.stt_ready,
+                            "stt_model": self.stt_model_id,
+                            "pointer_ready": self.pointer_ready,
+                            "last_transcript": self.last_transcript,
+                            "last_total_ms": self.last_total_ms,
                             "last_status": self.last_status,
                         },
                         indent=2,
-                    ),
+                    )
+                    + "\n",
                     encoding="utf-8",
                 )
             except Exception:
                 pass
-
-            if self._status_menu_item is not None:
-                self._status_menu_item.setTitle_(self.last_status)
-            if self._status_label is not None:
-                self._status_label.setStringValue_(self.last_status)
-
-            if ready:
-                perm_title = "Permissions: All OK"
-                perm_text = "Permissions: Accessibility OK  |  Screen Recording OK"
-            else:
-                missing = []
-                if not ax_ok:
-                    missing.append("Accessibility")
-                if not sr_ok:
-                    missing.append("Screen Recording")
-                perm_title = f"Grant {' + '.join(missing)}..."
-                perm_text = (
-                    f"Permissions: Accessibility {'OK' if ax_ok else 'OFF'}  |  "
-                    f"Screen Recording {'OK' if sr_ok else 'OFF'}  (auto-detects once toggled)"
-                )
-
-            if self._perm_label is not None:
-                self._perm_label.setStringValue_(perm_text)
-            if self._perm_menu_item is not None:
-                self._perm_menu_item.setTitle_(perm_title)
-            if self._perm_button is not None:
-                self._perm_button.setTitle_(perm_title)
-                self._perm_button.setEnabled_(not ready)
-
-            state = AppKit.NSControlStateValueOn if self.live_mode else AppKit.NSControlStateValueOff
-            if self._live_menu_item is not None:
-                self._live_menu_item.setState_(state)
-            if self._live_checkbox is not None:
-                self._live_checkbox.setState_(state)
-
-            if self._status_item is not None and self._status_item.button() is not None:
-                self._status_item.button().setTitle_("M" if not self.busy else "M...")
-
-        def showPrompt_(self, _sender: Any) -> None:
-            self._sync_ui()
-            if self._panel is None or self._input_field is None:
-                return
-            AppKit.NSApp.activateIgnoringOtherApps_(True)
-            self._panel.makeKeyAndOrderFront_(None)
-            self._panel.makeFirstResponder_(self._input_field)
-
-        def hidePrompt_(self, _sender: Any) -> None:
-            if self._panel is not None:
-                self._panel.orderOut_(None)
-
-        def runFromButton_(self, _sender: Any) -> None:
-            if self._input_field is None:
-                return
-            cmd = str(self._input_field.stringValue() or "").strip()
-            self.submitCommand_(cmd)
 
         def toggleLiveMode_(self, _sender: Any) -> None:
             if not self.live_mode:
@@ -415,35 +792,35 @@ def run_menubar_app(
                     return
                 self._user_set_dry_run = False
                 self.live_mode = True
-                self.last_status = "Live Control enabled — Mantis will act on your desktop."
+                self._show_pill("Live Control ON", dot_color="green", auto_hide_s=1.5)
             else:
                 self._user_set_dry_run = True
                 self.live_mode = False
-                self.last_status = "Dry-Run mode — Mantis will preview without clicking."
-            self._sync_ui()
+                self._show_pill("Dry-Run mode ON", dot_color="amber", auto_hide_s=1.5)
+            self._sync_menu_and_telemetry()
 
         def requestPermissions_(self, _sender: Any) -> None:
             perms = request_macos_permissions(open_settings=False)
             if perms["ready_for_live_control"]:
                 self.live_mode = True
                 self._user_set_dry_run = False
-                self.last_status = "Permissions granted! Live Control is ON."
+                self._start_hotkey_tap()
+                self._show_pill("Permissions OK · Hold Right ⌥", dot_color="green", auto_hide_s=2.0)
             elif not perms["accessibility"]:
                 open_macos_privacy_pane("accessibility")
-                self.last_status = "Toggle Mantis ON under Accessibility (auto-activates in ~2s)."
+                self._show_pill("Enable Mantis under Accessibility", dot_color="amber", auto_hide_s=3.5)
             else:
                 open_macos_privacy_pane("screen_recording")
-                self.last_status = "Toggle Mantis ON under Screen Recording, then Quit & reopen."
-            self._sync_ui()
-
-        def openOverlays_(self, _sender: Any) -> None:
-            subprocess.run(["open", str(self.overlay_dir)], check=False)
+                self._show_pill("Enable Mantis under Screen Recording", dot_color="amber", auto_hide_s=3.5)
+            self._sync_menu_and_telemetry()
 
         def quitApp_(self, _sender: Any) -> None:
+            if self.hotkey_tap is not None:
+                self.hotkey_tap.stop()
             AppKit.NSApp.terminate_(None)
 
         def _confirm_on_main_thread(self, step: ActionStep, reasons: tuple[str, ...]) -> bool:
-            self._pending_confirm_payload = {"step": step, "reasons": reasons}
+            self._pending_confirm = {"step": step, "reasons": reasons}
             self._confirm_event.clear()
             self.performSelectorOnMainThread_withObject_waitUntilDone_(
                 "showConfirmAlert:", None, False
@@ -452,7 +829,7 @@ def run_menubar_app(
             return self._confirm_result
 
         def showConfirmAlert_(self, _sender: Any) -> None:
-            payload = self._pending_confirm_payload or {}
+            payload = self._pending_confirm or {}
             step: ActionStep | None = payload.get("step")
             reasons: tuple[str, ...] = payload.get("reasons", ())
             alert = AppKit.NSAlert.alloc().init()
@@ -467,76 +844,15 @@ def run_menubar_app(
             self._confirm_result = bool(resp == AppKit.NSAlertFirstButtonReturn)
             self._confirm_event.set()
 
-        def submitCommand_(self, cmd: str) -> None:
-            if not cmd:
-                return
-            if self.loading or self.runner is None:
-                self.last_status = "Still loading Mantis MLX (~1s), please wait..."
-                self._sync_ui()
-                return
-            if self.busy:
-                return
-            if self._input_field is not None:
-                self._input_field.setStringValue_("")
-            self.hidePrompt_(None)
-            self.busy = True
-            self.last_status = f"Running: {cmd[:46]}"
-            self._sync_ui()
-            threading.Thread(target=self._execute_bg, args=(cmd,), daemon=True).start()
-
-        def _execute_bg(self, cmd: str) -> None:
-            assert self.runner is not None
-            try:
-                time.sleep(0.18)
-                dry_run = not self.live_mode
-                confirm_cb = self._confirm_on_main_thread if not dry_run else None
-                if cmd.lower().startswith("click:"):
-                    target = cmd.split(":", 1)[1].strip()
-                    overlay_path = self.overlay_dir / "last_click.png" if dry_run else None
-                    rep = self.runner.click_anything(
-                        target,
-                        dry_run=dry_run,
-                        coarse_to_fine="off",
-                        overlay_path=overlay_path,
-                        confirm_fn=confirm_cb,
-                    )
-                else:
-                    rep = self.runner.run_task(
-                        cmd,
-                        dry_run=dry_run,
-                        overlay_dir=self.overlay_dir if dry_run else None,
-                        confirm_fn=confirm_cb,
-                    )
-
-                tag = "DRY-RUN" if dry_run else "DONE"
-                state = tag if rep.succeeded else "STOPPED"
-                last_detail = rep.steps[-1].detail if rep.steps else cmd
-                self.last_status = f"[{state}] {rep.total_ms:.0f} ms — {last_detail[:64]}"
-
-                if dry_run:
-                    overlays = [s.overlay_path for s in rep.steps if s.overlay_path]
-                    if overlays:
-                        subprocess.run(["open", overlays[-1]], check=False)
-            except Exception as exc:
-                self.last_status = f"Error: {type(exc).__name__}: {exc}"
-            finally:
-                self.busy = False
-                self.performSelectorOnMainThread_withObject_waitUntilDone_(
-                    "finishCommandUi:", None, False
-                )
-
-        def finishCommandUi_(self, _sender: Any) -> None:
-            self._sync_ui()
-            if self._panel is not None:
-                self._panel.orderFrontRegardless()
-
     app = AppKit.NSApplication.sharedApplication()
-    controller = MantisMenubarController.alloc().initWithConfig_(
+    controller = MantisBackgroundAgent.alloc().initWithConfig_(
         {
             "bundle_dir": resolved_bundle,
             "profile_path": profile_path,
             "overlay_dir": overlay_dir,
+            "stt_model": stt_model,
             "start_live": start_live,
+            "trigger_keycode": trigger_keycode,
         }
     )
     app.setDelegate_(controller)
@@ -545,14 +861,16 @@ def run_menubar_app(
 
 
 def main(argv: list[str] | None = None) -> int:
-    p = argparse.ArgumentParser(description="Launch Mantis macOS HUD & menu bar app")
+    p = argparse.ArgumentParser(description="Launch invisible background Mantis voice + pointer agent")
     p.add_argument("--bundle", type=Path, default=_resolve_default_bundle())
     p.add_argument("--profile", type=Path, default=DEFAULT_PROFILE_PATH)
+    p.add_argument("--stt-model", type=str, default=DEFAULT_STT_MODEL)
     p.add_argument("--dry-run", action="store_true", help="Start in safe dry-run overlay mode")
     args = p.parse_args(argv)
     return run_menubar_app(
         bundle_dir=args.bundle,
         profile_path=args.profile,
+        stt_model=args.stt_model,
         start_live=not args.dry_run,
     )
 

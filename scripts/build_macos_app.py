@@ -77,9 +77,10 @@ def build_macos_app(
         "CFBundlePackageType": "APPL",
         "CFBundleExecutable": "Mantis",
         "LSMinimumSystemVersion": "14.0",
-        "LSUIElement": False,
+        "LSUIElement": True,
         "NSHighResolutionCapable": True,
         "NSAppleEventsUsageDescription": "Mantis uses macOS accessibility to click UI elements locally.",
+        "NSMicrophoneUsageDescription": "Mantis uses your microphone 100% locally for hold-to-talk voice commands.",
         "NSScreenCaptureUsageDescription": "Mantis captures your screen 100% locally to locate UI elements.",
     }
     with (contents / "Info.plist").open("wb") as f:

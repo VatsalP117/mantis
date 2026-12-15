@@ -347,4 +347,119 @@ def test_build_macos_app_bundle_creates_signed_executable(tmp_path: Path) -> Non
     plist = plistlib.loads((app_path / "Contents" / "Info.plist").read_bytes())
     assert plist["CFBundleIdentifier"] == BUNDLE_ID
     assert plist["CFBundleExecutable"] == "Mantis"
+    assert plist["LSUIElement"] is True
+    assert "NSMicrophoneUsageDescription" in plist
+
+
+def test_hold_to_talk_state_machine_press_release_and_cancel() -> None:
+    from mantis.runner.hotkey_tap import (
+        FLAG_ALT,
+        FLAG_CMD,
+        FLAG_SHIFT,
+        KEYCODE_LEFT_OPTION,
+        KEYCODE_M,
+        KEYCODE_RIGHT_OPTION,
+        HoldToTalkStateMachine,
+    )
+
+    sm = HoldToTalkStateMachine()
+
+    # Left Option must not trigger voice
+    assert sm.on_flags_changed(KEYCODE_LEFT_OPTION, FLAG_ALT) is None
+    assert sm.state == "idle"
+
+    # Normal hold-and-release Right Option
+    assert sm.on_flags_changed(KEYCODE_RIGHT_OPTION, FLAG_ALT) == "start"
+    assert sm.state == "recording"
+    assert sm.on_flags_changed(KEYCODE_RIGHT_OPTION, 0) == "stop"
+    assert sm.state == "idle"
+
+    # Pressing a regular key while holding Right Option cancels cleanly
+    assert sm.on_flags_changed(KEYCODE_RIGHT_OPTION, FLAG_ALT) == "start"
+    assert sm.on_key_down(0, FLAG_ALT) == "cancel"
+    assert sm.state == "cancelled"
+    assert sm.on_flags_changed(KEYCODE_RIGHT_OPTION, 0) is None
+    assert sm.state == "idle"
+
+    # Cmd+Shift+M opens silent text bar
+    assert sm.on_key_down(KEYCODE_M, FLAG_CMD | FLAG_SHIFT) == "text_bar"
+
+
+def test_clean_transcript_filters_whisper_silence_hallucinations() -> None:
+    from mantis.runner.voice import clean_transcript, compute_audio_rms
+
+    assert clean_transcript("Thank you.") == ""
+    assert clean_transcript("[BLANK_AUDIO]") == ""
+    assert clean_transcript("   (music)  ") == ""
+    assert clean_transcript("Open Maps.") == "Open Maps."
+    assert clean_transcript("Close this tab.") == "Close this tab."
+    assert compute_audio_rms(np.zeros((1600,), dtype=np.float32)) == 0.0
+
+
+def test_rule_planner_browser_and_os_voice_shortcuts() -> None:
+    planner = RulePlanner()
+
+    assert planner.plan("Close this tab.").steps[0].keys == ("cmd", "w")
+    assert planner.plan("Please open a new tab.").steps[0].keys == ("cmd", "t")
+    assert planner.plan("Hey Mantis, refresh this page!").steps[0].keys == ("cmd", "r")
+    assert planner.plan("go back").steps[0].keys == ("cmd", "[")
+    assert planner.plan("next tab").steps[0].keys == ("ctrl", "tab")
+    assert planner.plan("reopen closed tab").steps[0].keys == ("cmd", "shift", "t")
+    assert planner.plan("undo").steps[0].keys == ("cmd", "z")
+
+    p_url = planner.plan("go to github.com")
+    assert any(s.kind == "type" and s.text == "https://github.com" for s in p_url.steps)
+
+    p_google = planner.plan("google apple silicon mlx")
+    assert p_google.steps[0].keys == ("cmd", "t")
+    assert any(s.kind == "type" and s.text == "apple silicon mlx" for s in p_google.steps)
+
+    p_combo = planner.plan("open Chrome and close this tab")
+    assert p_combo.steps[0].kind == "open_app" and p_combo.steps[0].app == "Google Chrome"
+    assert p_combo.steps[-1].kind == "hotkey" and p_combo.steps[-1].keys == ("cmd", "w")
+
+    # Quit app must be safety-gated with confirm
+    p_quit = planner.plan("quit this app")
+    assert p_quit.steps[0].kind == "confirm"
+    assert p_quit.steps[1].keys == ("cmd", "q")
+
+
+def test_end_to_end_local_voice_to_action_pipeline(tmp_path: Path) -> None:
+    """E2E test: synthesized speech -> local MLX Whisper -> RulePlanner -> DryRun runner."""
+    import shutil
+    import subprocess
+    from scipy.io import wavfile
+
+    from mantis.runner.voice import LocalMLXTranscriber
+
+    if shutil.which("say") is None or shutil.which("ffmpeg") is None:
+        pytest.skip("macOS say/ffmpeg not available")
+
+    try:
+        stt = LocalMLXTranscriber()
+    except Exception as exc:
+        pytest.skip(f"Local MLX STT model unavailable: {exc}")
+
+    stt.warmup()
+    backend = DryRunMacOSBackend(frontmost_app="Google Chrome")
+    runner = MantisEverydayRunner(pointer=_StubPointer(), os_backend=backend)
+
+    for phrase, expected_kind in (("close this tab", "hotkey"), ("open Maps", "open_app")):
+        aiff = tmp_path / f"{expected_kind}.aiff"
+        wav = tmp_path / f"{expected_kind}.wav"
+        subprocess.run(["say", "-v", "Samantha", "-o", str(aiff), phrase], check=True)
+        subprocess.run(
+            ["ffmpeg", "-y", "-i", str(aiff), "-ar", "16000", "-ac", "1", str(wav)],
+            check=True,
+            capture_output=True,
+        )
+        _, raw = wavfile.read(wav)
+        audio = raw.astype(np.float32) / 32768.0
+        tr = stt.transcribe(audio)
+        assert tr.text, f"Empty transcript for {phrase!r}"
+        assert tr.latency_ms < 500.0
+        rep = runner.run_task(tr.text, dry_run=True)
+        assert rep.succeeded
+        assert rep.steps[0].kind == expected_kind
+
 
