@@ -25,6 +25,9 @@ macos = [
     "pyobjc-framework-Quartz>=10.0; sys_platform == 'darwin'",
 ]
 
+[project.scripts]
+mantis = "mantis.runner.cli:main"
+
 [dependency-groups]
 dev = [
     "pytest>=8.0.0",
