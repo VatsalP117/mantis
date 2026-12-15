@@ -13,10 +13,12 @@ Decomposes everyday macOS natural-language intents into structured `ActionPlan` 
 
 from __future__ import annotations
 
+import functools
 import json
 import re
 import time
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from typing import Any, Literal, Protocol
 
 from mantis.mlx.runtime import CoarseToFineMode
@@ -103,9 +105,53 @@ _APP_ALIASES: dict[str, str] = {
 }
 
 
+@functools.lru_cache(maxsize=1)
+def _installed_macos_apps() -> dict[str, str]:
+    """Map lowercase app names -> exact macOS bundle display names from standard app dirs."""
+    apps: dict[str, str] = {"finder": "Finder"}
+    search_dirs = (
+        Path("/Applications"),
+        Path("/System/Applications"),
+        Path("/System/Applications/Utilities"),
+        Path.home() / "Applications",
+    )
+    for d in search_dirs:
+        if not d.is_dir():
+            continue
+        try:
+            for item in d.iterdir():
+                if item.suffix == ".app":
+                    stem = item.stem
+                    apps.setdefault(stem.lower(), stem)
+        except OSError:
+            continue
+    return apps
+
+
+def _strip_app_filler(raw: str) -> str:
+    cleaned = raw.strip().strip("\"'.,!?;:")
+    cleaned = re.sub(r"^(?:the\s+)", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s+(?:app|application)$", "", cleaned, flags=re.IGNORECASE)
+    return cleaned.strip()
+
+
 def _canonical_app_name(raw: str) -> str:
-    cleaned = raw.strip().strip("\"'")
-    return _APP_ALIASES.get(cleaned.lower(), cleaned)
+    cleaned = _strip_app_filler(raw)
+    low = cleaned.lower()
+    if low in _APP_ALIASES:
+        return _APP_ALIASES[low]
+    installed = _installed_macos_apps()
+    if low in installed:
+        return installed[low]
+    return cleaned
+
+
+def _is_known_app(raw: str) -> bool:
+    cleaned = _strip_app_filler(raw)
+    low = cleaned.lower()
+    if low in _APP_ALIASES or low in {v.lower() for v in _APP_ALIASES.values()}:
+        return True
+    return low in _installed_macos_apps()
 
 
 class RulePlanner:
@@ -113,7 +159,7 @@ class RulePlanner:
 
     def plan(self, intent: str, *, profile: UserProfile | None = None) -> ActionPlan:
         t0 = time.perf_counter()
-        raw = intent.strip()
+        raw = intent.strip().rstrip(".!?;:")
         if not raw:
             raise ValueError("Intent must be non-empty")
 
@@ -222,14 +268,17 @@ class RulePlanner:
             steps.extend(self._parse_action_clauses(rest))
             notes = "app_then_actions"
 
-        # Pattern 6: Standalone "open <App>"
+        # Pattern 6: Standalone "open <App>" (matches any alias OR installed macOS .app, or "<X> app")
         elif (
             m := re.match(
-                r"^(?:open|launch|switch\s+to)\s+([a-z0-9 ._-]+?)$",
+                r"^(?:open|launch|switch\s+to)\s+(.+)$",
                 raw,
                 flags=re.IGNORECASE,
             )
-        ) and _canonical_app_name(m.group(1)).lower() in {v.lower() for v in _APP_ALIASES.values()}:
+        ) and (
+            _is_known_app(m.group(1))
+            or bool(re.search(r"\b(?:app|application)$", m.group(1).strip(), flags=re.IGNORECASE))
+        ):
             steps = [ActionStep(kind="open_app", app=_canonical_app_name(m.group(1)))]
             notes = "open_app_only"
 

@@ -333,6 +333,24 @@ def run_menubar_app(
             ax_ok = bool(perms["accessibility"])
             sr_ok = bool(perms["screen_recording"])
             ready = bool(perms["ready_for_live_control"])
+            try:
+                import json
+
+                Path("/tmp/mantis_live_status.json").write_text(
+                    json.dumps(
+                        {
+                            "accessibility": ax_ok,
+                            "screen_recording": sr_ok,
+                            "ready_for_live_control": ready,
+                            "live_mode": self.live_mode,
+                            "last_status": self.last_status,
+                        },
+                        indent=2,
+                    ),
+                    encoding="utf-8",
+                )
+            except Exception:
+                pass
 
             if self._status_menu_item is not None:
                 self._status_menu_item.setTitle_(self.last_status)

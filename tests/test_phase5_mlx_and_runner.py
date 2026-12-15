@@ -228,6 +228,14 @@ def test_rule_planner_covers_all_four_goal_task_buckets() -> None:
     p4 = planner.plan("star this repo and copy the clone URL")
     assert sum(1 for s in p4.steps if s.kind == "click") == 2
 
+    # Wispr Flow trailing punctuation & arbitrary macOS apps
+    p_finder = planner.plan("open Finder.")
+    assert len(p_finder.steps) == 1 and p_finder.steps[0].kind == "open_app" and p_finder.steps[0].app == "Finder"
+    p_maps = planner.plan("open Maps app.")
+    assert len(p_maps.steps) == 1 and p_maps.steps[0].kind == "open_app" and p_maps.steps[0].app == "Maps"
+    p_calc = planner.plan("open the Calculator app!")
+    assert len(p_calc.steps) == 1 and p_calc.steps[0].kind == "open_app" and p_calc.steps[0].app == "Calculator"
+
 
 def test_parse_llm_plan_json_handles_fenced_and_raw_output() -> None:
     raw = """Here is the plan:
