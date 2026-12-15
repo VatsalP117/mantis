@@ -1,18 +1,21 @@
-"""Native macOS menu bar app + Spotlight-style floating command HUD for Mantis.
+"""Native macOS menu bar + floating Spotlight HUD app for Mantis.
 
 Zero extra dependencies (uses PyObjC Cocoa/AppKit already in `.venv`):
-- Sits in the macOS menu bar (`Mantis`) with status, Dry-Run toggle, and 1-click
-  Permission Setup (auto-registers `Mantis.app` in Accessibility & Screen Recording).
-- Press `Cmd+Shift+M` (or click menu bar -> "Ask Mantis...") from any app to open a
-  floating prompt box. Type or dictate (e.g. Wispr Flow) a command and press Enter.
-- Mantis hides its prompt, captures the screen underneath, and executes via the
-  resident 6-bit MLX pointer (~245 ms/click, <1.3 GB peak RAM) with native macOS
-  `NSAlert` confirmation dialogs on destructive/send/submit actions.
+- Opens a clean, native floating Mantis HUD immediately on launch (and on `Cmd+Shift+M`,
+  menu bar click, or re-opening Mantis from Spotlight/Dock), so it is never hidden
+  behind the MacBook Air camera notch.
+- Includes built-in controls right in the HUD: command input (typing or Wispr Flow),
+  `Run` button, `Live Control` toggle (unchecked = safe Dry-Run with crosshair preview),
+  and a 1-click `Grant Permissions` button that triggers macOS Accessibility & Screen
+  Recording prompts directly.
+- Keeps the trained 6-bit MLX model resident in RAM (~0.82 GB weights, ~245 ms/click)
+  with native `NSAlert` confirmation dialogs on destructive/send/submit actions.
 """
 
 from __future__ import annotations
 
 import argparse
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -36,7 +39,7 @@ def run_menubar_app(
     profile_path: Path = DEFAULT_PROFILE_PATH,
     start_live: bool = True,
 ) -> int:
-    """Launch the native macOS menu bar app and floating Spotlight HUD."""
+    """Launch the native macOS Mantis floating HUD + menu bar app."""
     import AppKit  # type: ignore[import-not-found]
     import Foundation  # type: ignore[import-not-found]
     import objc  # type: ignore[import-not-found]
@@ -79,7 +82,7 @@ def run_menubar_app(
             self.runner: MantisEverydayRunner | None = None
             self.loading: bool = True
             self.busy: bool = False
-            self.last_status: str = "Loading Mantis MLX..."
+            self.last_status: str = "Loading Mantis MLX (~1s)..."
             self._confirm_event = threading.Event()
             self._confirm_result: bool = False
             self._pending_confirm_payload: dict[str, Any] | None = None
@@ -89,41 +92,51 @@ def run_menubar_app(
             self._live_menu_item = None
             self._panel = None
             self._input_field = None
-            self._hint_label = None
+            self._status_label = None
+            self._live_checkbox = None
+            self._perm_button = None
             self._field_delegate = None
             self._global_monitor = None
             self._local_monitor = None
             return self
 
         def applicationDidFinishLaunching_(self, _notification: Any) -> None:
-            # Accessory policy: lives in the menu bar without cluttering the Dock
-            AppKit.NSApp.setActivationPolicy_(AppKit.NSApplicationActivationPolicyAccessory)
+            # Regular app policy so Mantis appears in Dock/Cmd+Tab AND menu bar (never lost behind notch)
+            AppKit.NSApp.setActivationPolicy_(AppKit.NSApplicationActivationPolicyRegular)
             self._build_status_bar()
             self._build_floating_panel()
             self._install_hotkey_monitors()
 
-            # Request permissions cleanly on first launch if missing
             perms = check_macos_permissions()
             if not perms["ready_for_live_control"]:
                 self.live_mode = False
-                self._sync_menu_labels()
-                request_macos_permissions(open_settings=False)
+
+            self._sync_menu_labels()
+            # Show the HUD immediately on launch so user gets instant visual feedback
+            self.showPrompt_(None)
 
             # Warm up Mantis MLX in background so UI opens instantaneously
             threading.Thread(target=self._load_model_bg, daemon=True).start()
+
+        def applicationShouldHandleReopen_hasVisibleWindows_(
+            self, _app: Any, _has_visible: bool
+        ) -> bool:
+            self.showPrompt_(None)
+            return True
 
         def _build_status_bar(self) -> None:
             bar = AppKit.NSStatusBar.systemStatusBar()
             self._status_item = bar.statusItemWithLength_(AppKit.NSVariableStatusItemLength)
             btn = self._status_item.button()
             if btn is not None:
-                btn.setTitle_("Mantis")
+                # Short 1-letter badge so it fits even beside the MacBook Air notch
+                btn.setTitle_("M")
                 btn.setToolTip_("Mantis Local Visual Pointer (Cmd+Shift+M)")
 
             menu = AppKit.NSMenu.alloc().init()
 
             ask_item = AppKit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
-                "Ask Mantis...  (Cmd+Shift+M)", "showPrompt:", ""
+                "Open Mantis HUD  (Cmd+Shift+M)", "showPrompt:", ""
             )
             ask_item.setTarget_(self)
             menu.addItem_(ask_item)
@@ -163,19 +176,18 @@ def run_menubar_app(
             menu.addItem_(quit_item)
 
             self._status_item.setMenu_(menu)
-            self._sync_menu_labels()
 
         def _build_floating_panel(self) -> None:
-            width, height = 560.0, 96.0
+            width, height = 600.0, 146.0
             screen = AppKit.NSScreen.mainScreen()
             frame = screen.visibleFrame() if screen else Foundation.NSMakeRect(0, 0, 1440, 900)
             x = frame.origin.x + (frame.size.width - width) / 2.0
-            y = frame.origin.y + frame.size.height * 0.72
+            y = frame.origin.y + frame.size.height * 0.68
 
             style = (
                 AppKit.NSWindowStyleMaskTitled
                 | AppKit.NSWindowStyleMaskClosable
-                | AppKit.NSWindowStyleMaskFullSizeContentView
+                | AppKit.NSWindowStyleMaskMiniaturizable
             )
             panel = AppKit.NSPanel.alloc().initWithContentRect_styleMask_backing_defer_(
                 Foundation.NSMakeRect(x, y, width, height),
@@ -183,41 +195,70 @@ def run_menubar_app(
                 AppKit.NSBackingStoreBuffered,
                 False,
             )
-            panel.setTitle_("Mantis — Local Visual Pointer")
-            panel.setTitlebarAppearsTransparent_(True)
+            panel.setTitle_("Mantis — Local Visual Pointer (Cmd+Shift+M)")
             panel.setLevel_(AppKit.NSFloatingWindowLevel)
             panel.setCollectionBehavior_(
                 AppKit.NSWindowCollectionBehaviorCanJoinAllSpaces
-                | AppKit.NSWindowCollectionBehaviorTransient
+                | AppKit.NSWindowCollectionBehaviorMoveToActiveSpace
             )
             panel.setHidesOnDeactivate_(False)
 
             content = panel.contentView()
 
+            # Command input field
             field = AppKit.NSTextField.alloc().initWithFrame_(
-                Foundation.NSMakeRect(16.0, 36.0, width - 32.0, 32.0)
+                Foundation.NSMakeRect(16.0, 94.0, width - 116.0, 32.0)
             )
             field.setPlaceholderString_(
-                "Type or dictate (e.g. 'open Finder and click Downloads', 'click: Search')"
+                "Type or dictate: 'open Finder and click Downloads', 'click: Search'..."
             )
-            field.setFont_(AppKit.NSFont.systemFontOfSize_(15.0))
+            field.setFont_(AppKit.NSFont.systemFontOfSize_(14.5))
             field.setBezeled_(True)
             field.setBezelStyle_(AppKit.NSTextFieldRoundedBezel)
             self._field_delegate = _MantisPromptFieldDelegate.alloc().initWithApp_(self)
             field.setDelegate_(self._field_delegate)
             content.addSubview_(field)
 
-            hint = AppKit.NSTextField.labelWithString_(
-                "Enter to run  |  Esc to close  |  100% local Apple MLX"
+            # Run button
+            run_btn = AppKit.NSButton.alloc().initWithFrame_(
+                Foundation.NSMakeRect(width - 92.0, 93.0, 76.0, 34.0)
             )
-            hint.setFrame_(Foundation.NSMakeRect(18.0, 10.0, width - 36.0, 18.0))
-            hint.setFont_(AppKit.NSFont.systemFontOfSize_(11.5))
-            hint.setTextColor_(AppKit.NSColor.secondaryLabelColor())
-            content.addSubview_(hint)
+            run_btn.setTitle_("Run")
+            run_btn.setBezelStyle_(AppKit.NSBezelStyleRounded)
+            run_btn.setKeyEquivalent_("\r")
+            run_btn.setTarget_(self)
+            run_btn.setAction_("runFromButton:")
+            content.addSubview_(run_btn)
+
+            # Live Control checkbox
+            live_cb = AppKit.NSButton.checkboxWithTitle_target_action_(
+                "Live Control (unchecked = safe Dry-Run preview)", self, "toggleLiveMode:"
+            )
+            live_cb.setFrame_(Foundation.NSMakeRect(16.0, 52.0, 340.0, 24.0))
+            content.addSubview_(live_cb)
+
+            # Grant Permissions button
+            perm_btn = AppKit.NSButton.alloc().initWithFrame_(
+                Foundation.NSMakeRect(width - 178.0, 48.0, 162.0, 30.0)
+            )
+            perm_btn.setTitle_("Grant Permissions...")
+            perm_btn.setBezelStyle_(AppKit.NSBezelStyleRounded)
+            perm_btn.setTarget_(self)
+            perm_btn.setAction_("requestPermissions:")
+            content.addSubview_(perm_btn)
+
+            # Status label
+            status_lbl = AppKit.NSTextField.labelWithString_(self.last_status)
+            status_lbl.setFrame_(Foundation.NSMakeRect(18.0, 14.0, width - 36.0, 22.0))
+            status_lbl.setFont_(AppKit.NSFont.systemFontOfSize_(12.0))
+            status_lbl.setTextColor_(AppKit.NSColor.secondaryLabelColor())
+            content.addSubview_(status_lbl)
 
             self._panel = panel
             self._input_field = field
-            self._hint_label = hint
+            self._status_label = status_lbl
+            self._live_checkbox = live_cb
+            self._perm_button = perm_btn
 
         def _install_hotkey_monitors(self) -> None:
             # Global & local Cmd+Shift+M hotkey (keycode 46 = 'm')
@@ -255,7 +296,7 @@ def run_menubar_app(
                 self.loading = False
                 mem = pointer.memory_stats()
                 self.last_status = (
-                    f"Ready: {self.bundle_dir.name} ({mem['weights_active_gb']:.2f} GB)"
+                    f"Ready · {self.bundle_dir.name} ({mem['weights_active_gb']:.2f} GB) · ~245 ms/click"
                 )
             except Exception as exc:
                 self.loading = False
@@ -271,36 +312,38 @@ def run_menubar_app(
             perms = check_macos_permissions()
             if self._status_menu_item is not None:
                 self._status_menu_item.setTitle_(self.last_status)
+            if self._status_label is not None:
+                self._status_label.setStringValue_(self.last_status)
+
+            if perms["ready_for_live_control"]:
+                perm_title = "Permissions: OK"
+            else:
+                missing = []
+                if not perms["accessibility"]:
+                    missing.append("Accessibility")
+                if not perms["screen_recording"]:
+                    missing.append("Screen")
+                perm_title = f"Grant {' + '.join(missing)}..."
+
             if self._perm_menu_item is not None:
-                if perms["ready_for_live_control"]:
-                    self._perm_menu_item.setTitle_("Permissions: Accessibility + Screen OK")
-                else:
-                    missing = []
-                    if not perms["accessibility"]:
-                        missing.append("Accessibility")
-                    if not perms["screen_recording"]:
-                        missing.append("Screen Recording")
-                    self._perm_menu_item.setTitle_(
-                        f"Grant Permissions (Missing: {', '.join(missing)})..."
-                    )
+                self._perm_menu_item.setTitle_(perm_title)
+            if self._perm_button is not None:
+                self._perm_button.setTitle_(perm_title)
+                self._perm_button.setEnabled_(not perms["ready_for_live_control"])
+
+            state = AppKit.NSControlStateValueOn if self.live_mode else AppKit.NSControlStateValueOff
             if self._live_menu_item is not None:
-                self._live_menu_item.setState_(
-                    AppKit.NSControlStateValueOn if self.live_mode else AppKit.NSControlStateValueOff
-                )
+                self._live_menu_item.setState_(state)
+            if self._live_checkbox is not None:
+                self._live_checkbox.setState_(state)
+
             if self._status_item is not None and self._status_item.button() is not None:
-                badge = "Mantis" if not self.busy else "Mantis..."
-                self._status_item.button().setTitle_(badge)
-            if self._hint_label is not None:
-                mode_str = "LIVE control" if self.live_mode else "SAFE DRY-RUN (saves crosshair PNG)"
-                self._hint_label.setStringValue_(
-                    f"Mode: {mode_str}  |  Enter to run  |  Esc to close"
-                )
+                self._status_item.button().setTitle_("M" if not self.busy else "M...")
 
         def showPrompt_(self, _sender: Any) -> None:
             self._sync_menu_labels()
             if self._panel is None or self._input_field is None:
                 return
-            self._input_field.setStringValue_("")
             AppKit.NSApp.activateIgnoringOtherApps_(True)
             self._panel.makeKeyAndOrderFront_(None)
             self._panel.makeFirstResponder_(self._input_field)
@@ -309,12 +352,18 @@ def run_menubar_app(
             if self._panel is not None:
                 self._panel.orderOut_(None)
 
+        def runFromButton_(self, _sender: Any) -> None:
+            if self._input_field is None:
+                return
+            cmd = str(self._input_field.stringValue() or "").strip()
+            self.submitCommand_(cmd)
+
         def toggleLiveMode_(self, _sender: Any) -> None:
             if not self.live_mode:
                 perms = check_macos_permissions()
                 if not perms["ready_for_live_control"]:
                     request_macos_permissions(open_settings=True)
-                    self.last_status = "Enable Accessibility & Screen Recording, then restart Mantis"
+                    self.last_status = "Toggle Mantis ON in System Settings, then Quit & reopen Mantis"
                     self._sync_menu_labels()
                     return
             self.live_mode = not self.live_mode
@@ -324,18 +373,16 @@ def run_menubar_app(
             perms = request_macos_permissions(open_settings=True)
             if perms["ready_for_live_control"]:
                 self.live_mode = True
-                self.last_status = "Permissions granted! Live mode enabled."
+                self.last_status = "Permissions granted! Live Control enabled."
             else:
                 if not perms["accessibility"]:
                     open_macos_privacy_pane("accessibility")
                 if not perms["screen_recording"]:
                     open_macos_privacy_pane("screen_recording")
-                self.last_status = "Toggle Mantis in System Settings, then quit & reopen Mantis"
+                self.last_status = "Toggle Mantis ON in Privacy & Security, then Quit & reopen Mantis"
             self._sync_menu_labels()
 
         def openOverlays_(self, _sender: Any) -> None:
-            import subprocess
-
             subprocess.run(["open", str(self.overlay_dir)], check=False)
 
         def quitApp_(self, _sender: Any) -> None:
@@ -367,17 +414,19 @@ def run_menubar_app(
             self._confirm_event.set()
 
         def submitCommand_(self, cmd: str) -> None:
-            self.hidePrompt_(None)
             if not cmd:
                 return
             if self.loading or self.runner is None:
-                self.last_status = "Still loading Mantis MLX (~1s)..."
+                self.last_status = "Still loading Mantis MLX (~1s), please wait..."
                 self._sync_menu_labels()
                 return
             if self.busy:
                 return
+            if self._input_field is not None:
+                self._input_field.setStringValue_("")
+            self.hidePrompt_(None)
             self.busy = True
-            self.last_status = f"Running: {cmd[:36]}"
+            self.last_status = f"Running: {cmd[:42]}"
             self._sync_menu_labels()
             threading.Thread(target=self._execute_bg, args=(cmd,), daemon=True).start()
 
@@ -385,7 +434,7 @@ def run_menubar_app(
             assert self.runner is not None
             try:
                 # Let the hidden prompt panel finish animating away before screencapture
-                time.sleep(0.15)
+                time.sleep(0.18)
                 dry_run = not self.live_mode
                 confirm_cb = self._confirm_on_main_thread if not dry_run else None
                 if cmd.lower().startswith("click:"):
@@ -407,14 +456,11 @@ def run_menubar_app(
                     )
                 tag = "DRY-RUN" if dry_run else "DONE"
                 state = tag if rep.succeeded else "STOPPED"
-                self.last_status = f"[{state}] {rep.total_ms:.0f} ms | {cmd[:34]}"
+                self.last_status = f"[{state}] {rep.total_ms:.0f} ms | {cmd[:42]}"
 
-                # In dry-run mode, pop open the latest crosshair overlay in Preview
                 if dry_run:
                     overlays = [s.overlay_path for s in rep.steps if s.overlay_path]
                     if overlays:
-                        import subprocess
-
                         subprocess.run(["open", overlays[-1]], check=False)
             except Exception as exc:
                 self.last_status = f"Error: {type(exc).__name__}: {exc}"
@@ -439,7 +485,7 @@ def run_menubar_app(
 
 
 def main(argv: list[str] | None = None) -> int:
-    p = argparse.ArgumentParser(description="Launch Mantis macOS menu bar app")
+    p = argparse.ArgumentParser(description="Launch Mantis macOS menu bar & HUD app")
     p.add_argument("--bundle", type=Path, default=_resolve_default_bundle())
     p.add_argument("--profile", type=Path, default=DEFAULT_PROFILE_PATH)
     p.add_argument("--dry-run", action="store_true", help="Start in safe dry-run overlay mode")

@@ -77,7 +77,7 @@ def build_macos_app(
         "CFBundlePackageType": "APPL",
         "CFBundleExecutable": "Mantis",
         "LSMinimumSystemVersion": "14.0",
-        "LSUIElement": True,
+        "LSUIElement": False,
         "NSHighResolutionCapable": True,
         "NSAppleEventsUsageDescription": "Mantis uses macOS accessibility to click UI elements locally.",
         "NSScreenCaptureUsageDescription": "Mantis captures your screen 100% locally to locate UI elements.",
@@ -128,8 +128,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument(
         "--output",
         type=Path,
-        default=Path.home() / "Applications" / "Mantis.app",
-        help="Destination .app bundle path (default: ~/Applications/Mantis.app)",
+        default=Path("/Applications/Mantis.app"),
+        help="Destination .app bundle path (default: /Applications/Mantis.app for instant Spotlight indexing)",
     )
     p.add_argument("--no-sign", action="store_true")
     p.add_argument("--launch", action="store_true", help="Launch Mantis.app immediately after building")

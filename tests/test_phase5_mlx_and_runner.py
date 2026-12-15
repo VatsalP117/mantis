@@ -338,5 +338,5 @@ def test_build_macos_app_bundle_creates_signed_executable(tmp_path: Path) -> Non
     assert (app_path / "Contents" / "MacOS" / "Mantis").is_file()
     plist = plistlib.loads((app_path / "Contents" / "Info.plist").read_bytes())
     assert plist["CFBundleIdentifier"] == BUNDLE_ID
-    assert plist["LSUIElement"] is True
+    assert plist["CFBundleExecutable"] == "Mantis"
 
