@@ -321,3 +321,22 @@ def test_exported_4bit_mlx_bundle_smoke() -> None:
     assert 0.0 <= res.y_norm <= 1.0
     assert res.num_visual_tokens == 240
     assert engine.weights_active_gb < 1.5
+
+
+def test_build_macos_app_bundle_creates_signed_executable(tmp_path: Path) -> None:
+    import plistlib
+    import sys
+
+    from scripts.build_macos_app import BUNDLE_ID, build_macos_app
+
+    app_path = build_macos_app(
+        repo_dir=Path.cwd(),
+        python_path=Path(sys.executable),
+        output_app=tmp_path / "Mantis.app",
+        sign=True,
+    )
+    assert (app_path / "Contents" / "MacOS" / "Mantis").is_file()
+    plist = plistlib.loads((app_path / "Contents" / "Info.plist").read_bytes())
+    assert plist["CFBundleIdentifier"] == BUNDLE_ID
+    assert plist["LSUIElement"] is True
+
