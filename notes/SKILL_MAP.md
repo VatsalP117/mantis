@@ -28,7 +28,7 @@ Topic: Mantis (Speed-First Visual Pointer)    overall: ██░░░░░░�
 ## Build Phases
 - [x] **Phase 0:** Diagnostic & skill map placement
 - [x] **Phase 1:** M4 Air latency benchmark of candidate backbones (zero Colab credits) — selected `Qwen/Qwen3.5-0.8B` (see `notes/phase1_m4_benchmark_results.md`)
-- [ ] **Phase 2:** Pointer head architecture & spatial loss design (PyTorch)
+- [x] **Phase 2:** Pointer head architecture & spatial loss design (PyTorch) — `CrossAttentionPointerHead`, `SpatialPointerLoss`, `MantisPointerModel` on `Qwen3_5Model` (see `notes/phase2_overfit_sanity_results.md`)
 - [ ] **Phase 3:** Data pipeline (OS-Atlas/WaveUI + macOS `AXUIElement` harvester + Playwright forms + held-out evals)
 - [ ] **Phase 4:** Colab training runs (SFT / spatial loss → ablations → optional RLVR/GRPO)
 - [ ] **Phase 5:** MLX quantization/export + 100% local System-1/System-2 everyday macOS runner
