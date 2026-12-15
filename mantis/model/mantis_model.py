@@ -198,15 +198,28 @@ class MantisPointerModel(nn.Module):
             # Qwen3.5 requires mm_token_type_ids (1 at image tokens, 0 elsewhere) for 3D M-RoPE
             mm_token_type_ids = (input_ids == self.image_token_id).to(dtype=torch.int32)
 
-        backbone_out = self.backbone(
-            input_ids=input_ids,
-            attention_mask=attention_mask,
-            pixel_values=pixel_values,
-            image_grid_thw=image_grid_thw,
-            mm_token_type_ids=mm_token_type_ids,
-            use_cache=False,
-        )
-        hidden_states = backbone_out.last_hidden_state
+        backbone_trainable = any(p.requires_grad for p in self.backbone.parameters())
+        if backbone_trainable:
+            backbone_out = self.backbone(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                pixel_values=pixel_values,
+                image_grid_thw=image_grid_thw,
+                mm_token_type_ids=mm_token_type_ids,
+                use_cache=False,
+            )
+            hidden_states = backbone_out.last_hidden_state
+        else:
+            with torch.no_grad():
+                backbone_out = self.backbone(
+                    input_ids=input_ids,
+                    attention_mask=attention_mask,
+                    pixel_values=pixel_values,
+                    image_grid_thw=image_grid_thw,
+                    mm_token_type_ids=mm_token_type_ids,
+                    use_cache=False,
+                )
+            hidden_states = backbone_out.last_hidden_state.detach()
 
         visual_hidden, query_hidden, visual_mask, grid_hws = self.extract_visual_and_query_states(
             hidden_states=hidden_states,
