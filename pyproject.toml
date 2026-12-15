@@ -4,14 +4,25 @@ version = "0.1.0"
 description = "Speed-first, 100% local macOS visual pointer model for Apple Silicon (MLX)"
 requires-python = ">=3.12"
 dependencies = [
+    "datasets>=4.0.0",
     "mlx>=0.32.0",
     "mlx-vlm>=0.8.0",
     "numpy>=2.0.0",
     "pillow>=11.0.0",
     "psutil>=7.0.0",
+    "pyarrow>=18.0.0",
     "safetensors>=0.4.0",
     "torch>=2.5.0",
     "transformers>=5.0.0",
+]
+
+[project.optional-dependencies]
+synth = [
+    "playwright>=1.50.0",
+]
+macos = [
+    "pyobjc-framework-ApplicationServices>=10.0; sys_platform == 'darwin'",
+    "pyobjc-framework-Quartz>=10.0; sys_platform == 'darwin'",
 ]
 
 [dependency-groups]

@@ -10,10 +10,10 @@ __pycache__/
 venv/
 *.egg-info/
 
-# ML artifacts / large local files
-data/
-checkpoints/
-outputs/
+# ML artifacts / large local files (root-anchored so packages like mantis/data/ stay tracked)
+/data/
+/checkpoints/
+/outputs/
 *.pt
 *.pth
 *.safetensors
