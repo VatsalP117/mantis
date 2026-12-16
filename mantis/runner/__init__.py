@@ -1,5 +1,12 @@
 """Local macOS everyday computer-use runner (OS Primitives + System 1 MLX + System 2 Planner)."""
 
+from mantis.runner.ax_grounding import (
+    AXMatchResult,
+    LiveAXElement,
+    capture_live_ax_elements,
+    match_ax_element,
+    resolve_live_ax_target,
+)
 from mantis.runner.executor import (
     MantisEverydayRunner,
     StepExecutionLog,
@@ -34,6 +41,7 @@ from mantis.runner.voice import (
 )
 
 __all__ = [
+    "AXMatchResult",
     "ActionPlan",
     "ActionStep",
     "DEFAULT_PROFILE_PATH",
@@ -41,6 +49,7 @@ __all__ = [
     "DryRunMacOSBackend",
     "GlobalHotkeyTap",
     "HoldToTalkStateMachine",
+    "LiveAXElement",
     "LiveMacOSBackend",
     "LocalMLXTranscriber",
     "MLXLocalPlanner",
@@ -55,10 +64,13 @@ __all__ = [
     "TranscriptionResult",
     "UserProfile",
     "assess_step_safety",
+    "capture_live_ax_elements",
     "check_macos_permissions",
     "clean_transcript",
+    "match_ax_element",
     "norm_to_screen_pt",
     "parse_llm_plan_json",
     "request_macos_permissions",
+    "resolve_live_ax_target",
     "save_click_overlay",
 ]
