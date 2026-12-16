@@ -126,6 +126,7 @@ def open_macos_privacy_pane(pane: str = "accessibility") -> None:
     urls = {
         "accessibility": "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
         "screen_recording": "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
+        "microphone": "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone",
     }
     url = urls.get(pane, urls["accessibility"])
     subprocess.run(["open", url], check=False, capture_output=True)

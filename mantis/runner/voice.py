@@ -64,6 +64,7 @@ class TranscriptionResult:
     audio_duration_s: float
     rms: float
     filtered_as_silence: bool = False
+    zero_signal: bool = False
 
 
 def clean_transcript(raw_text: str) -> str:
@@ -176,8 +177,8 @@ class LocalMLXTranscriber:
         *,
         processor_id: str | None = None,
         initial_prompt: str = DESKTOP_COMMAND_PROMPT,
-        min_duration_s: float = 0.20,
-        min_rms: float = 0.004,
+        min_duration_s: float = 0.18,
+        min_rms: float = 0.0008,
     ) -> None:
         import mlx.core as mx
         from mlx_audio.stt import load
@@ -220,14 +221,16 @@ class LocalMLXTranscriber:
         duration_s = len(audio) / float(sample_rate)
         rms = compute_audio_rms(audio)
 
+        zero_signal = audio.size > 0 and rms < 1e-6
         if duration_s < self.min_duration_s or rms < self.min_rms:
             return TranscriptionResult(
                 text="",
                 raw_text="",
                 latency_ms=0.0,
                 audio_duration_s=round(duration_s, 2),
-                rms=round(rms, 5),
+                rms=round(rms, 6),
                 filtered_as_silence=True,
+                zero_signal=zero_signal,
             )
 
         t0 = time.perf_counter()

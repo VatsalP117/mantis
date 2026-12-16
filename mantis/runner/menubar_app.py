@@ -41,6 +41,17 @@ from mantis.runner.planner import ActionStep, RulePlanner
 from mantis.runner.profile import DEFAULT_PROFILE_PATH, UserProfile
 from mantis.runner.voice import DEFAULT_STT_MODEL, LocalMLXTranscriber, MicRecorder
 
+TRACE_LOG_PATH = Path("/tmp/mantis_voice_trace.log")
+
+
+def _trace(msg: str) -> None:
+    try:
+        ts = time.strftime("%H:%M:%S")
+        with TRACE_LOG_PATH.open("a", encoding="utf-8") as f:
+            f.write(f"[{ts}] {msg}\n")
+    except Exception:
+        pass
+
 
 def run_menubar_app(
     *,
@@ -101,6 +112,7 @@ def run_menubar_app(
 
             self.stt_ready: bool = False
             self.pointer_ready: bool = False
+            self._last_ax_ok: bool = False
             self.busy: bool = False
             self.last_status: str = "Starting Mantis..."
             self.last_transcript: str = ""
@@ -138,11 +150,19 @@ def run_menubar_app(
                 self._build_status_bar()
                 self._build_voice_pill()
                 self._build_text_pill()
-                self._start_hotkey_tap()
 
                 perms = check_macos_permissions()
+                self._last_ax_ok = bool(perms["accessibility"])
+                if self._last_ax_ok:
+                    self._start_hotkey_tap(force_restart=True)
                 self.live_mode = bool(perms["ready_for_live_control"]) and not self._user_set_dry_run
                 self._sync_menu_and_telemetry()
+
+                # Recreate CGEventTap automatically after macOS sleep/wake
+                ws = AppKit.NSWorkspace.sharedWorkspace()
+                ws.notificationCenter().addObserver_selector_name_object_(
+                    self, "handleSystemWake:", AppKit.NSWorkspaceDidWakeNotification, None
+                )
 
                 if not perms["ready_for_live_control"]:
                     self._show_pill("Permissions needed · Open Mantis menu", dot_color="amber", auto_hide_s=5.0)
@@ -164,9 +184,12 @@ def run_menubar_app(
                 Path("/tmp/mantis_app_error.log").write_text(msg, encoding="utf-8")
                 print(msg, flush=True)
 
-        def _start_hotkey_tap(self) -> None:
-            if self.hotkey_tap is not None and self.hotkey_tap.active:
+        def _start_hotkey_tap(self, *, force_restart: bool = False) -> None:
+            if not force_restart and self.hotkey_tap is not None and self.hotkey_tap.active:
                 return
+            if self.hotkey_tap is not None:
+                self.hotkey_tap.stop()
+                self.hotkey_tap = None
             tap = GlobalHotkeyTap(
                 on_voice_start=lambda: self.performSelectorOnMainThread_withObject_waitUntilDone_(
                     "handleVoiceStart:", None, False
@@ -184,11 +207,20 @@ def run_menubar_app(
             )
             tap.start()
             self.hotkey_tap = tap
+            _trace(f"hotkey_tap started active={tap.active} error={tap.error}")
+
+        def handleSystemWake_(self, _notif: Any) -> None:
+            _trace("system_wake -> restarting CGEventTap")
+            if check_macos_permissions()["accessibility"]:
+                self._start_hotkey_tap(force_restart=True)
 
         def pollPermissions_(self, _timer: Any) -> None:
             perms = check_macos_permissions()
-            if perms["accessibility"] and (self.hotkey_tap is None or not self.hotkey_tap.active):
-                self._start_hotkey_tap()
+            ax_now = bool(perms["accessibility"])
+            # Restart CGEventTap cleanly if Accessibility just flipped False -> True
+            if ax_now and (not self._last_ax_ok or self.hotkey_tap is None or not self.hotkey_tap.active):
+                self._start_hotkey_tap(force_restart=True)
+            self._last_ax_ok = ax_now
             if perms["ready_for_live_control"] and not self.live_mode and not self._user_set_dry_run:
                 self.live_mode = True
                 if self.stt_ready and self.pointer_ready:
@@ -533,6 +565,7 @@ def run_menubar_app(
         # ------------------------------------------------------------------
 
         def handleVoiceStart_(self, _sender: Any) -> None:
+            _trace(f"voice_start busy={self.busy} stt_ready={self.stt_ready}")
             if self.busy:
                 return
             if not self.stt_ready:
@@ -545,10 +578,13 @@ def run_menubar_app(
             except Exception as exc:
                 self._stop_meter_timer()
                 self.last_status = f"Mic error: {type(exc).__name__}: {exc}"
+                _trace(f"mic_error: {self.last_status}")
                 self._sync_menu_and_telemetry()
-                self._show_pill("Mic permission needed — check Settings", dot_color="red", auto_hide_s=3.0)
+                self._show_pill("Mic permission needed — opening Settings", dot_color="red", auto_hide_s=3.5)
+                open_macos_privacy_pane("microphone")
 
         def handleVoiceCancel_(self, _sender: Any) -> None:
+            _trace("voice_cancel")
             self._stop_meter_timer()
             if self.recorder.is_recording:
                 self.recorder.stop()
@@ -559,6 +595,7 @@ def run_menubar_app(
             if not self.recorder.is_recording:
                 return
             audio = self.recorder.stop()
+            _trace(f"voice_stop frames={len(audio)}")
             if self.busy or self.transcriber is None:
                 self.hideVoicePill_(None)
                 return
@@ -571,9 +608,23 @@ def run_menubar_app(
             try:
                 t_all0 = time.perf_counter()
                 tr = self.transcriber.transcribe(audio)
-                if tr.filtered_as_silence or not tr.text:
+                _trace(
+                    f"transcribe dur={tr.audio_duration_s}s rms={tr.rms} "
+                    f"zero={tr.zero_signal} filtered={tr.filtered_as_silence} "
+                    f"ms={tr.latency_ms} raw={tr.raw_text!r} clean={tr.text!r}"
+                )
+                if tr.zero_signal:
+                    self.last_status = "Mic blocked (0.0 signal) — allow Microphone for Mantis"
                     self.performSelectorOnMainThread_withObject_waitUntilDone_(
-                        "hideVoicePill:", None, False
+                        "handleMicBlocked:", None, False
+                    )
+                    return
+                if tr.filtered_as_silence or not tr.text:
+                    self.last_status = f"No speech heard (dur={tr.audio_duration_s}s, rms={tr.rms:.4f})"
+                    self.performSelectorOnMainThread_withObject_waitUntilDone_(
+                        "showResultPill:",
+                        {"text": "Didn't hear speech — hold & speak", "color": "amber"},
+                        False,
                     )
                     return
 
@@ -586,6 +637,7 @@ def run_menubar_app(
                 self._execute_command_inner(cmd, stt_ms=tr.latency_ms, t_all0=t_all0)
             except Exception as exc:
                 self.last_status = f"Error: {type(exc).__name__}: {exc}"
+                _trace(f"exec_error: {self.last_status}")
                 self.performSelectorOnMainThread_withObject_waitUntilDone_(
                     "showResultPill:", {"text": self.last_status[:48], "color": "red"}, False
                 )
@@ -594,6 +646,10 @@ def run_menubar_app(
                 self.performSelectorOnMainThread_withObject_waitUntilDone_(
                     "syncMenuMain:", None, False
                 )
+
+        def handleMicBlocked_(self, _sender: Any) -> None:
+            self._show_pill("Allow Microphone for Mantis in Settings", dot_color="red", auto_hide_s=4.0)
+            open_macos_privacy_pane("microphone")
 
         def showHeardPill_(self, text: str) -> None:
             self._show_pill(f"“{str(text)[:36]}”", dot_color="blue", show_bars=False, auto_hide_s=None)
@@ -705,6 +761,10 @@ def run_menubar_app(
                     )
 
             total_ms = round((time.perf_counter() - t_all0) * 1000.0, 0)
+            _trace(
+                f"exec cmd={cmd!r} live={self.live_mode} ok={rep.succeeded} "
+                f"ms={total_ms} steps={[(s.kind, s.status, s.detail) for s in rep.steps]}"
+            )
             self.last_total_ms = total_ms
             if rep.succeeded:
                 prefix = "✓" if self.live_mode else "Dry-Run:"

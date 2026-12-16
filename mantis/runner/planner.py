@@ -427,6 +427,16 @@ class RulePlanner:
             matched_sub = next((keys for pat, keys, _ in _INSTANT_HOTKEY_PATTERNS if pat.match(clause_clean)), None)
             if matched_sub is not None:
                 out.append(ActionStep(kind="hotkey", keys=matched_sub))
+            elif m := re.match(
+                r"^(?:type|enter|write)\s+[\"']?(.+?)[\"']?\s+(?:in|into|on)\s+(?:the\s+)?(.+)$",
+                clause_clean,
+                flags=re.IGNORECASE,
+            ):
+                text_val = m.group(1).strip()
+                target_el = m.group(2).strip()
+                out.append(ActionStep(kind="click", target=target_el))
+                out.append(ActionStep(kind="wait", seconds=0.15))
+                out.append(ActionStep(kind="type", text=text_val))
             elif m := re.match(r"^press\s+([a-z0-9+\- ]+)$", low):
                 keys = tuple(k.strip() for k in re.split(r"[+\s]+", m.group(1)) if k.strip())
                 out.append(ActionStep(kind="hotkey", keys=keys))
