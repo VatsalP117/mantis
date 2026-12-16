@@ -423,6 +423,11 @@ def test_rule_planner_browser_and_os_voice_shortcuts() -> None:
     assert p_quit.steps[0].kind == "confirm"
     assert p_quit.steps[1].keys == ("cmd", "q")
 
+    # "type <text> in/into <target>" -> click target + wait + type text
+    p_type_in = planner.plan("type john in the searchbar")
+    assert p_type_in.steps[0].kind == "click" and p_type_in.steps[0].target == "searchbar"
+    assert p_type_in.steps[-1].kind == "type" and p_type_in.steps[-1].text == "john"
+
 
 def test_end_to_end_local_voice_to_action_pipeline(tmp_path: Path) -> None:
     """E2E test: synthesized speech -> local MLX Whisper -> RulePlanner -> DryRun runner."""

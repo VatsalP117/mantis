@@ -45,12 +45,31 @@ int main(int argc, char *argv[]) {
 """
 
 
+def _detect_codesign_identity() -> str:
+    """Prefer a local Apple Development cert so macOS TCC permissions survive rebuilds."""
+    try:
+        out = subprocess.check_output(
+            ["security", "find-identity", "-v", "-p", "codesigning"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+        for line in out.splitlines():
+            if "Apple Development:" in line:
+                parts = line.strip().split()
+                if len(parts) >= 2 and len(parts[1]) == 40:
+                    return parts[1]
+    except Exception:
+        pass
+    return "-"
+
+
 def build_macos_app(
     *,
     repo_dir: Path,
     python_path: Path,
     output_app: Path,
     sign: bool = True,
+    sign_identity: str | None = None,
 ) -> Path:
     """Compile and package `Mantis.app` pointing at this repo's `.venv`."""
     repo_abs = repo_dir.resolve()
@@ -112,8 +131,9 @@ def build_macos_app(
     binary_path.chmod(0o755)
 
     if sign:
+        ident = sign_identity or _detect_codesign_identity()
         subprocess.run(
-            ["codesign", "--force", "--deep", "--sign", "-", "--identifier", BUNDLE_ID, str(output_app)],
+            ["codesign", "--force", "--deep", "--sign", ident, "--identifier", BUNDLE_ID, str(output_app)],
             check=True,
             capture_output=True,
             text=True,
