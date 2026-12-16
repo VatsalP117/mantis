@@ -55,11 +55,12 @@ class ActionStep:
     scroll_dy: int = 0
     seconds: float = 0.0
     coarse_to_fine: CoarseToFineMode = "auto"
+    prefer_input: bool = False
     reason: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
-        return {k: v for k, v in d.items() if v not in (None, "", (), 0, 0.0) or k == "kind"}
+        return {k: v for k, v in d.items() if v not in (None, "", (), 0, 0.0, False) or k == "kind"}
 
 
 @dataclass(frozen=True)
@@ -434,8 +435,10 @@ class RulePlanner:
             ):
                 text_val = m.group(1).strip()
                 target_el = m.group(2).strip()
-                out.append(ActionStep(kind="click", target=target_el))
-                out.append(ActionStep(kind="wait", seconds=0.15))
+                out.append(ActionStep(kind="click", target=target_el, prefer_input=True))
+                out.append(ActionStep(kind="wait", seconds=0.12))
+                if any(k in target_el.lower() for k in ("search", "address", "url", "omnibox")):
+                    out.append(ActionStep(kind="hotkey", keys=("cmd", "a")))
                 out.append(ActionStep(kind="type", text=text_val))
             elif m := re.match(r"^press\s+([a-z0-9+\- ]+)$", low):
                 keys = tuple(k.strip() for k in re.split(r"[+\s]+", m.group(1)) if k.strip())

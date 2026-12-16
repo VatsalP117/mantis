@@ -18,6 +18,7 @@ from typing import Any, Callable, Protocol
 from PIL import Image
 
 from mantis.mlx.runtime import CoarseToFineConfig, CoarseToFineMode, PointerClickResult
+from mantis.runner.ax_grounding import AXMatchResult, resolve_live_ax_target
 from mantis.runner.macos_os import (
     DryRunMacOSBackend,
     LiveMacOSBackend,
@@ -57,6 +58,7 @@ class StepExecutionLog:
     click_xy_norm: tuple[float, float] | None = None
     click_xy_pt: tuple[float, float] | None = None
     confidence: float | None = None
+    grounding_source: str | None = None  # "ax:<strategy>" | "mlx_visual"
     overlay_path: str | None = None
     used_coarse_to_fine: bool = False
 
@@ -85,8 +87,11 @@ class TaskExecutionReport:
         }
 
 
+AXResolverFn = Callable[[str, bool], AXMatchResult | None]
+
+
 class MantisEverydayRunner:
-    """Unified 3-layer local macOS computer-use runner."""
+    """Unified 3-layer local macOS computer-use runner (OS + Hybrid AX/MLX + Planner)."""
 
     def __init__(
         self,
@@ -96,12 +101,18 @@ class MantisEverydayRunner:
         profile: UserProfile | None = None,
         os_backend: MacOSBackend | None = None,
         allow_sensitive_apps: bool = False,
+        use_ax_grounding: bool = True,
+        ax_resolver: AXResolverFn | None = None,
     ) -> None:
         self.pointer = pointer
         self.planner: PlannerBackend = planner or RulePlanner()
         self.profile: UserProfile = profile or UserProfile()
         self.os_backend: MacOSBackend = os_backend or LiveMacOSBackend()
         self.allow_sensitive_apps = allow_sensitive_apps
+        self.use_ax_grounding = use_ax_grounding
+        self.ax_resolver: AXResolverFn = ax_resolver or (
+            lambda target, prefer_input: resolve_live_ax_target(target, prefer_input=prefer_input)
+        )
 
     def click_anything(
         self,
@@ -230,6 +241,7 @@ class MantisEverydayRunner:
                 backend=backend,
                 dry_run=dry_run,
                 window_only=window_only,
+                has_static_image=(static_image is not None),
                 overlay_dir=overlay_dir,
                 explicit_overlay_path=explicit_overlay_path if len(plan.steps) == 1 else None,
             )
@@ -257,6 +269,7 @@ class MantisEverydayRunner:
         backend: MacOSBackend,
         dry_run: bool,
         window_only: bool,
+        has_static_image: bool = False,
         overlay_dir: Path | None,
         explicit_overlay_path: Path | None,
     ) -> StepExecutionLog:
@@ -327,35 +340,59 @@ class MantisEverydayRunner:
 
             if step.kind in ("click", "fill_field"):
                 target = step.target or ""
-                img, region = backend.capture(window_only=window_only)
-                pred = self.pointer.predict(
-                    img,
-                    target,
-                    coarse_to_fine=step.coarse_to_fine,
-                )
-                x_pt, y_pt = norm_to_screen_pt(pred.x_norm, pred.y_norm, region)
-                backend.click_at(x_pt, y_pt, button=step.button, clicks=step.clicks)
-
-                overlay_str: str | None = None
+                prefer_input = bool(step.prefer_input or step.kind == "fill_field")
                 out_overlay = explicit_overlay_path or (
                     overlay_dir / f"step_{idx:02d}_{step.kind}.png" if overlay_dir else None
                 )
-                if out_overlay is not None:
-                    badge = (
-                        f"{target[:28]} | {pred.timings_ms.get('total_ms', 0.0):.0f}ms "
-                        f"| p={pred.window_prob:.2f}"
-                    )
-                    save_click_overlay(
-                        img,
-                        pred.x_norm,
-                        pred.y_norm,
-                        out_overlay,
-                        label=badge,
-                        crop_box_px=pred.crop_box_px,
-                    )
-                    overlay_str = str(out_overlay)
 
-                detail = f"click {target!r} @ pt=({x_pt:.1f}, {y_pt:.1f})"
+                # Layer 1.5: Try live macOS Accessibility tree first (~40-60 ms, exact boxes)
+                # Skip live AX when running on an offline static screenshot (e.g. CLI --image / tests)
+                ax_match: AXMatchResult | None = None
+                is_static_dry_run = has_static_image or (
+                    isinstance(backend, DryRunMacOSBackend) and backend.static_image is not None
+                )
+                if self.use_ax_grounding and not is_static_dry_run:
+                    ax_match = self.ax_resolver(target, prefer_input)
+
+                overlay_str: str | None = None
+                if ax_match is not None:
+                    x_pt, y_pt = ax_match.x_pt, ax_match.y_pt
+                    click_xy_norm: tuple[float, float] | None = None
+                    confidence = ax_match.confidence
+                    grounding_source = f"ax:{ax_match.strategy}"
+                    used_ctf = False
+                    backend.click_at(x_pt, y_pt, button=step.button, clicks=step.clicks)
+                else:
+                    # Layer 2: Fall back seamlessly to Mantis 6-bit MLX visual pointer (~245 ms)
+                    img, region = backend.capture(window_only=window_only)
+                    pred = self.pointer.predict(
+                        img,
+                        target,
+                        coarse_to_fine=step.coarse_to_fine,
+                    )
+                    x_pt, y_pt = norm_to_screen_pt(pred.x_norm, pred.y_norm, region)
+                    click_xy_norm = (pred.x_norm, pred.y_norm)
+                    confidence = pred.window_prob
+                    grounding_source = "mlx_visual"
+                    used_ctf = pred.used_coarse_to_fine
+                    backend.click_at(x_pt, y_pt, button=step.button, clicks=step.clicks)
+
+                    if out_overlay is not None:
+                        badge = (
+                            f"{target[:28]} | {pred.timings_ms.get('total_ms', 0.0):.0f}ms "
+                            f"| p={pred.window_prob:.2f}"
+                        )
+                        save_click_overlay(
+                            img,
+                            pred.x_norm,
+                            pred.y_norm,
+                            out_overlay,
+                            label=badge,
+                            crop_box_px=pred.crop_box_px,
+                        )
+                        overlay_str = str(out_overlay)
+
+                detail = f"click {target!r} [{grounding_source}] @ pt=({x_pt:.1f}, {y_pt:.1f})"
                 if step.kind == "fill_field":
                     value = self._resolve_fill_value(step)
                     if value is None:
@@ -365,15 +402,16 @@ class MantisEverydayRunner:
                             status="skipped",
                             duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
                             detail=f"No profile value for key={step.profile_key!r} / target={target!r}",
-                            click_xy_norm=(pred.x_norm, pred.y_norm),
+                            click_xy_norm=click_xy_norm,
                             click_xy_pt=(x_pt, y_pt),
-                            confidence=pred.window_prob,
+                            confidence=confidence,
+                            grounding_source=grounding_source,
                             overlay_path=overlay_str,
-                            used_coarse_to_fine=pred.used_coarse_to_fine,
+                            used_coarse_to_fine=used_ctf,
                         )
                     backend.press_hotkey(["cmd", "a"])
                     backend.type_text(value)
-                    detail = f"fill_field {target!r} -> {self.profile.mask_text(value)!r}"
+                    detail = f"fill_field {target!r} [{grounding_source}] -> {self.profile.mask_text(value)!r}"
 
                 return StepExecutionLog(
                     index=idx,
@@ -381,11 +419,12 @@ class MantisEverydayRunner:
                     status=status,
                     duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
                     detail=detail,
-                    click_xy_norm=(pred.x_norm, pred.y_norm),
+                    click_xy_norm=click_xy_norm,
                     click_xy_pt=(x_pt, y_pt),
-                    confidence=pred.window_prob,
+                    confidence=confidence,
+                    grounding_source=grounding_source,
                     overlay_path=overlay_str,
-                    used_coarse_to_fine=pred.used_coarse_to_fine,
+                    used_coarse_to_fine=used_ctf,
                 )
 
             return StepExecutionLog(

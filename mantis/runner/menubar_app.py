@@ -763,7 +763,7 @@ def run_menubar_app(
             total_ms = round((time.perf_counter() - t_all0) * 1000.0, 0)
             _trace(
                 f"exec cmd={cmd!r} live={self.live_mode} ok={rep.succeeded} "
-                f"ms={total_ms} steps={[(s.kind, s.status, s.detail) for s in rep.steps]}"
+                f"ms={total_ms} steps={[(s.kind, s.status, s.grounding_source, s.detail) for s in rep.steps]}"
             )
             self.last_total_ms = total_ms
             if rep.succeeded:
