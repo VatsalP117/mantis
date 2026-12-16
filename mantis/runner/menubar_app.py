@@ -112,6 +112,7 @@ def run_menubar_app(
 
             self.stt_ready: bool = False
             self.pointer_ready: bool = False
+            self._last_ax_ok: bool = False
             self.busy: bool = False
             self.last_status: str = "Starting Mantis..."
             self.last_transcript: str = ""
@@ -149,11 +150,19 @@ def run_menubar_app(
                 self._build_status_bar()
                 self._build_voice_pill()
                 self._build_text_pill()
-                self._start_hotkey_tap()
 
                 perms = check_macos_permissions()
+                self._last_ax_ok = bool(perms["accessibility"])
+                if self._last_ax_ok:
+                    self._start_hotkey_tap(force_restart=True)
                 self.live_mode = bool(perms["ready_for_live_control"]) and not self._user_set_dry_run
                 self._sync_menu_and_telemetry()
+
+                # Recreate CGEventTap automatically after macOS sleep/wake
+                ws = AppKit.NSWorkspace.sharedWorkspace()
+                ws.notificationCenter().addObserver_selector_name_object_(
+                    self, "handleSystemWake:", AppKit.NSWorkspaceDidWakeNotification, None
+                )
 
                 if not perms["ready_for_live_control"]:
                     self._show_pill("Permissions needed · Open Mantis menu", dot_color="amber", auto_hide_s=5.0)
@@ -175,9 +184,12 @@ def run_menubar_app(
                 Path("/tmp/mantis_app_error.log").write_text(msg, encoding="utf-8")
                 print(msg, flush=True)
 
-        def _start_hotkey_tap(self) -> None:
-            if self.hotkey_tap is not None and self.hotkey_tap.active:
+        def _start_hotkey_tap(self, *, force_restart: bool = False) -> None:
+            if not force_restart and self.hotkey_tap is not None and self.hotkey_tap.active:
                 return
+            if self.hotkey_tap is not None:
+                self.hotkey_tap.stop()
+                self.hotkey_tap = None
             tap = GlobalHotkeyTap(
                 on_voice_start=lambda: self.performSelectorOnMainThread_withObject_waitUntilDone_(
                     "handleVoiceStart:", None, False
@@ -195,11 +207,20 @@ def run_menubar_app(
             )
             tap.start()
             self.hotkey_tap = tap
+            _trace(f"hotkey_tap started active={tap.active} error={tap.error}")
+
+        def handleSystemWake_(self, _notif: Any) -> None:
+            _trace("system_wake -> restarting CGEventTap")
+            if check_macos_permissions()["accessibility"]:
+                self._start_hotkey_tap(force_restart=True)
 
         def pollPermissions_(self, _timer: Any) -> None:
             perms = check_macos_permissions()
-            if perms["accessibility"] and (self.hotkey_tap is None or not self.hotkey_tap.active):
-                self._start_hotkey_tap()
+            ax_now = bool(perms["accessibility"])
+            # Restart CGEventTap cleanly if Accessibility just flipped False -> True
+            if ax_now and (not self._last_ax_ok or self.hotkey_tap is None or not self.hotkey_tap.active):
+                self._start_hotkey_tap(force_restart=True)
+            self._last_ax_ok = ax_now
             if perms["ready_for_live_control"] and not self.live_mode and not self._user_set_dry_run:
                 self.live_mode = True
                 if self.stt_ready and self.pointer_ready:
