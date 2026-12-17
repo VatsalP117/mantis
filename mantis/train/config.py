@@ -183,6 +183,8 @@ class TrainConfig:
     train_shards: list[str] = field(default_factory=list)
     eval_shards: dict[str, str] = field(default_factory=dict)
     primary_eval_name: str = "everyday_macos_100"
+    zoom_crop_prob: float = 0.0
+    eval_2stage_crop_size: int = 384
     eval_every_steps: int = 200
     eval_batch_size: int = 8
     log_every_steps: int = 20
@@ -318,6 +320,27 @@ def build_preset_config(preset: str, **overrides: object) -> TrainConfig:
             eval_every_steps=200,
             log_every_steps=25,
             save_every_steps=300,
+        ),
+        # Phase 6B: Scaled Mantis v2 (~100k-140k multi-domain + native 384x384 zoom crops)
+        "colab_v2_scaled": TrainConfig(
+            preset="colab_v2_scaled",
+            run_name="mantis_v2_scaled",
+            sigma_patches=0.5,
+            stage_a_steps=100,
+            stage_b_steps=3600,
+            effective_batch_size=64,
+            warmup_ratio=0.05,
+            stage_a_head_lr=1e-3,
+            head_lr=4e-4,
+            llm_lr=4e-5,
+            vision_lr=2e-5,
+            primary_eval_name="composite",
+            eval_every_steps=600,
+            eval_batch_size=16,
+            log_every_steps=25,
+            save_every_steps=1200,
+            num_workers=4,
+            rlvr_steps=0,
         ),
     }
     if preset not in presets:

@@ -94,7 +94,9 @@ def load_qwen35_processor(model_id: str = "Qwen/Qwen3.5-0.8B") -> Any:
     """Load HF Qwen3.5 AutoProcessor, falling back cleanly if torchvision is unavailable."""
     try:
         return AutoProcessor.from_pretrained(model_id)
-    except ImportError:
+    except (ImportError, ValueError) as exc:
+        if isinstance(exc, ValueError) and "torchvision" not in str(exc).lower():
+            raise
         tokenizer = AutoTokenizer.from_pretrained(model_id)
         image_processor = Qwen2VLImageProcessorPil.from_pretrained(model_id)
         return Qwen35LiteProcessor(tokenizer=tokenizer, image_processor=image_processor)

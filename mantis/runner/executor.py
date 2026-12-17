@@ -10,6 +10,7 @@ Connects:
 
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -88,6 +89,22 @@ class TaskExecutionReport:
 
 
 AXResolverFn = Callable[[str, bool], AXMatchResult | None]
+CursorPosFn = Callable[[], tuple[float, float] | None]
+ClickReticleCallback = Callable[[float, float, str], None]
+
+
+def _default_macos_cursor_pos() -> tuple[float, float] | None:
+    """Return current macOS logical cursor `(x_pt, y_pt)` via Quartz, or None if unavailable."""
+    try:
+        import Quartz  # type: ignore[import-not-found]
+
+        ev = Quartz.CGEventCreate(None)
+        if ev is None:
+            return None
+        loc = Quartz.CGEventGetLocation(ev)
+        return (float(loc.x), float(loc.y))
+    except Exception:
+        return None
 
 
 class MantisEverydayRunner:
@@ -103,6 +120,9 @@ class MantisEverydayRunner:
         allow_sensitive_apps: bool = False,
         use_ax_grounding: bool = True,
         ax_resolver: AXResolverFn | None = None,
+        cursor_pos_fn: CursorPosFn | None = None,
+        takeover_threshold_pt: float = 45.0,
+        on_click_callback: ClickReticleCallback | None = None,
     ) -> None:
         self.pointer = pointer
         self.planner: PlannerBackend = planner or RulePlanner()
@@ -113,6 +133,9 @@ class MantisEverydayRunner:
         self.ax_resolver: AXResolverFn = ax_resolver or (
             lambda target, prefer_input: resolve_live_ax_target(target, prefer_input=prefer_input)
         )
+        self.cursor_pos_fn: CursorPosFn | None = cursor_pos_fn
+        self.takeover_threshold_pt = float(takeover_threshold_pt)
+        self.on_click_callback = on_click_callback
 
     def click_anything(
         self,
@@ -196,9 +219,33 @@ class MantisEverydayRunner:
 
         logs: list[StepExecutionLog] = []
         succeeded = True
+        last_synthetic_pt: tuple[float, float] | None = None
+        live_cursor_fn = self.cursor_pos_fn or (None if dry_run else _default_macos_cursor_pos)
 
         for idx, step in enumerate(plan.steps):
             t_step0 = time.perf_counter()
+
+            # Skydive-style human takeover killswitch: if user moved the mouse after a
+            # prior synthetic click in a multi-step plan, immediately yield control.
+            if idx > 0 and last_synthetic_pt is not None and live_cursor_fn is not None:
+                cur_pt = live_cursor_fn()
+                if cur_pt is not None:
+                    moved = math.hypot(
+                        cur_pt[0] - last_synthetic_pt[0],
+                        cur_pt[1] - last_synthetic_pt[1],
+                    )
+                    if moved > self.takeover_threshold_pt:
+                        logs.append(
+                            StepExecutionLog(
+                                index=idx,
+                                kind=step.kind,
+                                status="aborted",
+                                duration_ms=round((time.perf_counter() - t_step0) * 1000.0, 2),
+                                detail=f"Human takeover detected (cursor moved {moved:.0f}pt); yielded control",
+                            )
+                        )
+                        succeeded = False
+                        break
             front_app = backend.get_frontmost_app()
             safety = assess_step_safety(
                 step,
@@ -246,7 +293,9 @@ class MantisEverydayRunner:
                 explicit_overlay_path=explicit_overlay_path if len(plan.steps) == 1 else None,
             )
             logs.append(step_log)
-            if step_log.status in ("error", "blocked", "denied"):
+            if step_log.click_xy_pt is not None and step_log.status in ("ok", "dry_run"):
+                last_synthetic_pt = step_log.click_xy_pt
+            if step_log.status in ("error", "blocked", "denied", "aborted"):
                 succeeded = False
                 break
 
@@ -362,6 +411,11 @@ class MantisEverydayRunner:
                     grounding_source = f"ax:{ax_match.strategy}"
                     used_ctf = False
                     backend.click_at(x_pt, y_pt, button=step.button, clicks=step.clicks)
+                    if self.on_click_callback is not None:
+                        try:
+                            self.on_click_callback(x_pt, y_pt, grounding_source)
+                        except Exception:
+                            pass
                 else:
                     # Layer 2: Fall back seamlessly to Mantis 6-bit MLX visual pointer (~245 ms)
                     img, region = backend.capture(window_only=window_only)
@@ -376,6 +430,11 @@ class MantisEverydayRunner:
                     grounding_source = "mlx_visual"
                     used_ctf = pred.used_coarse_to_fine
                     backend.click_at(x_pt, y_pt, button=step.button, clicks=step.clicks)
+                    if self.on_click_callback is not None:
+                        try:
+                            self.on_click_callback(x_pt, y_pt, grounding_source)
+                        except Exception:
+                            pass
 
                     if out_overlay is not None:
                         badge = (

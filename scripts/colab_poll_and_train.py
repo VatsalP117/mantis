@@ -538,13 +538,14 @@ def _download_remote_file_chunked(
     local_path: Path,
     *,
     chunk_mb: int = 200,
+    max_retries: int = 3,
 ) -> bool:
     """Download a large remote file in `chunk_mb` chunks with end-to-end SHA-256 verification."""
     import hashlib
 
     remote_chunk_dir = f"{remote_path}.chunks"
     split_code = f"""
-import hashlib, json, os, subprocess
+import json, subprocess
 from pathlib import Path
 src = Path({remote_path!r})
 if not src.exists():
@@ -554,34 +555,37 @@ else:
     dst.mkdir(parents=True, exist_ok=True)
     for old in dst.glob('part_*'):
         old.unlink()
-    h = hashlib.sha256()
-    with src.open('rb') as f:
-        for block in iter(lambda: f.read(1024 * 1024), b''):
-            h.update(block)
+    sha_out = subprocess.check_output(['sha256sum', str(src)], text=True).strip().split()[0]
     subprocess.check_call(['split', '-b', '{chunk_mb}M', '-d', '-a', '3', str(src), str(dst / 'part_')])
     parts = sorted(p.name for p in dst.glob('part_*'))
     print('MANTIS_SPLIT_JSON::' + json.dumps({{
         'exists': True,
-        'sha256': h.hexdigest(),
+        'sha256': sha_out,
         'size': src.stat().st_size,
         'parts': parts,
     }}), flush=True)
 """
-    proc = subprocess.run(
-        [colab_bin, "exec", "-s", session_name, "--timeout", "180"],
-        input=split_code,
-        capture_output=True,
-        text=True,
-        timeout=240,
-    )
-    if proc.returncode != 0:
-        return False
-
     meta = None
-    for line in proc.stdout.splitlines():
-        if "MANTIS_SPLIT_JSON::" in line:
-            meta = json.loads(line.split("MANTIS_SPLIT_JSON::", 1)[1].strip())
-            break
+    for attempt in range(1, max_retries + 1):
+        try:
+            proc = subprocess.run(
+                [colab_bin, "exec", "-s", session_name, "--timeout", "180"],
+                input=split_code,
+                capture_output=True,
+                text=True,
+                timeout=240,
+            )
+            if proc.returncode == 0:
+                for line in proc.stdout.splitlines():
+                    if "MANTIS_SPLIT_JSON::" in line:
+                        meta = json.loads(line.split("MANTIS_SPLIT_JSON::", 1)[1].strip())
+                        break
+            if meta is not None:
+                break
+        except subprocess.TimeoutExpired:
+            print(f"[colab warn] Remote split timed out (attempt {attempt}/{max_retries}); retrying...", flush=True)
+        time.sleep(5)
+
     if not meta or not meta.get("exists"):
         return False
 
@@ -590,13 +594,26 @@ else:
     try:
         for part in meta["parts"]:
             lp = local_chunks / part
-            dl = subprocess.run(
-                [colab_bin, "download", "-s", session_name, f"{remote_chunk_dir}/{part}", str(lp)],
-                capture_output=True,
-                text=True,
-                timeout=300,
-            )
-            if dl.returncode != 0 or not lp.exists():
+            ok = False
+            for attempt in range(1, max_retries + 1):
+                try:
+                    dl = subprocess.run(
+                        [colab_bin, "download", "-s", session_name, f"{remote_chunk_dir}/{part}", str(lp)],
+                        capture_output=True,
+                        text=True,
+                        timeout=300,
+                    )
+                    if dl.returncode == 0 and lp.exists() and lp.stat().st_size > 0:
+                        ok = True
+                        break
+                except subprocess.TimeoutExpired:
+                    pass
+                print(
+                    f"[colab warn] Chunk {part} download retry ({attempt}/{max_retries})...",
+                    flush=True,
+                )
+                time.sleep(5)
+            if not ok:
                 return False
 
         h = hashlib.sha256()
@@ -611,7 +628,8 @@ else:
     finally:
         for p in local_chunks.glob("*"):
             p.unlink(missing_ok=True)
-        local_chunks.rmdir()
+        if local_chunks.exists():
+            local_chunks.rmdir()
 
 
 def _stream_colab_exec(
@@ -824,6 +842,7 @@ def run_remote_phase4_pipeline(
     skip_data_prep: bool = False,
     install_playwright: bool = False,
     include_pilot_train: bool = False,
+    download_evals: bool = False,
     local_artifacts_root: Path = Path("artifacts/phase4"),
     log_dir: Path = Path("logs"),
 ) -> Path:
@@ -994,12 +1013,14 @@ else:
         tf.extractall(local_out_dir)
 
     local_backbone = local_out_dir / "backbone_checkpoint.tar"
+    expect_backbone = "--no-save-backbone" not in train_extra_args
     got_backbone = _download_remote_file_chunked(
         colab_bin,
         session.session_name,
         f"{remote_out}/backbone_checkpoint.tar",
         local_backbone,
         chunk_mb=200,
+        max_retries=5,
     )
     if got_backbone and local_backbone.exists() and local_backbone.stat().st_size > 0:
         print(
@@ -1009,10 +1030,51 @@ else:
         with tarfile.open(local_backbone, "r") as tf:
             tf.extractall(local_out_dir)
         local_backbone.unlink(missing_ok=True)
+    elif expect_backbone:
+        raise RuntimeError(
+            f"DOWNLOAD_FAILED: Backbone download failed for `{run_name}` on session `{session.session_name}`!"
+        )
     else:
         print("[colab] No full backbone tar downloaded (or skipped); reports & pointer head saved.", flush=True)
 
     print(f"[colab] Extracted Phase 4 artifacts into {local_out_dir}", flush=True)
+
+    if download_evals:
+        eval_pack_code = """
+import tarfile
+from pathlib import Path
+data_dir = Path('/content/mantis/data/phase4_colab')
+eval_tar = data_dir / 'eval_shards.tar'
+with tarfile.open(eval_tar, 'w') as tf:
+    mf = data_dir / 'manifest.json'
+    if mf.exists():
+        tf.add(mf, arcname='manifest.json')
+    eval_dir = data_dir / 'eval'
+    if eval_dir.exists():
+        for p in sorted(eval_dir.glob('*.parquet')):
+            tf.add(p, arcname=f'eval/{p.name}')
+print('[remote] Packaged eval shards:', eval_tar, f'({eval_tar.stat().st_size / 1e6:.1f} MB)', flush=True)
+"""
+        rc_ev = _stream_colab_exec(
+            colab_bin, session.session_name, eval_pack_code, log_file=log_file, idle_timeout=180.0
+        )
+        if rc_ev == 0:
+            local_eval_tar = local_out_dir / "eval_shards.tar"
+            got_evals = _download_remote_file_chunked(
+                colab_bin,
+                session.session_name,
+                "/content/mantis/data/phase4_colab/eval_shards.tar",
+                local_eval_tar,
+                chunk_mb=200,
+            )
+            if got_evals and local_eval_tar.exists():
+                eval_dst = Path("data/phase6b_evals")
+                eval_dst.mkdir(parents=True, exist_ok=True)
+                with tarfile.open(local_eval_tar, "r") as tf:
+                    tf.extractall(eval_dst)
+                local_eval_tar.unlink(missing_ok=True)
+                print(f"[colab] Downloaded & verified frozen eval shards into {eval_dst}", flush=True)
+
     return local_out_dir
 
 
@@ -1127,6 +1189,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="",
         help="Extra CLI flags passed to `scripts/phase4_train.py` (quoted string).",
     )
+    parser.add_argument(
+        "--artifacts-root",
+        type=Path,
+        default=Path("artifacts/phase4"),
+        help="Local root directory to save downloaded run artifacts (default: artifacts/phase4).",
+    )
+    parser.add_argument(
+        "--download-evals",
+        action="store_true",
+        help="Also pull frozen eval Parquet shards & data manifest locally into data/phase6b_evals.",
+    )
     return parser.parse_args(argv)
 
 
@@ -1184,6 +1257,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
+    preserve_session_on_err = False
     try:
         out_dir = run_remote_phase4_pipeline(
             colab_bin,
@@ -1195,11 +1269,17 @@ def main(argv: list[str] | None = None) -> int:
             skip_data_prep=args.skip_data_prep,
             install_playwright=args.install_playwright,
             include_pilot_train=args.include_pilot_train,
+            download_evals=args.download_evals,
+            local_artifacts_root=args.artifacts_root,
         )
         print(f"[done] Phase 4 run `{run_name}` complete. Artifacts saved to: {out_dir}", flush=True)
         return 0
+    except Exception as exc:
+        if "DOWNLOAD_FAILED" in str(exc):
+            preserve_session_on_err = True
+        raise
     finally:
-        if not args.keep_session:
+        if not args.keep_session and not preserve_session_on_err:
             stopped = stop_session(colab_bin, session.session_name)
             print(
                 f"[cleanup] Stopped session `{session.session_name}`: {stopped}",
@@ -1207,7 +1287,8 @@ def main(argv: list[str] | None = None) -> int:
             )
         else:
             print(
-                f"[keep] Leaving session `{session.session_name}` alive (--keep-session). "
+                f"[keep] Leaving session `{session.session_name}` alive "
+                f"(keep_session={args.keep_session}, preserve_on_download_err={preserve_session_on_err}). "
                 f"Stop later with: colab stop -s {session.session_name}",
                 flush=True,
             )

@@ -40,8 +40,9 @@ def _benchmark_latency_profile(
     warmup: int = 2,
     runs: int = 10,
     coarse_to_fine: CoarseToFineConfig | CoarseToFineMode = "off",
+    clear_vision_cache_each_run: bool = True,
 ) -> dict[str, Any]:
-    engine.reset_peak_memory()
+    engine.reset_peak_memory(clear_vision_cache=True)
     stage_samples: dict[str, list[float]] = {
         "resize_ms": [],
         "preprocess_ms": [],
@@ -54,6 +55,8 @@ def _benchmark_latency_profile(
     }
     last_res = None
     for i in range(warmup + runs):
+        if clear_vision_cache_each_run:
+            engine._vision_cache.clear()
         res = engine.predict(image, instruction, coarse_to_fine=coarse_to_fine)
         last_res = res
         if i >= warmup:
@@ -67,6 +70,7 @@ def _benchmark_latency_profile(
         "visual_grid": f"{last_res.visual_grid[1]}x{last_res.visual_grid[0]}",
         "num_visual_tokens": last_res.num_visual_tokens,
         "used_coarse_to_fine": last_res.used_coarse_to_fine,
+        "vision_cache_hit": last_res.vision_cache_hit,
         "runs": runs,
         "p50_ms": {k: round(statistics.median(v), 2) for k, v in stage_samples.items()},
         "p95_total_ms": round(_percentile(stage_samples["total_ms"], 95), 2),
@@ -98,6 +102,17 @@ def _evaluate_bundle_in_process(
         warmup=warmup,
         runs=latency_runs,
         coarse_to_fine="off",
+        clear_vision_cache_each_run=True,
+    )
+
+    lat_1stage_cached = _benchmark_latency_profile(
+        engine,
+        sample0_img,
+        sample0_instr,
+        warmup=warmup,
+        runs=latency_runs,
+        coarse_to_fine="off",
+        clear_vision_cache_each_run=False,
     )
 
     hi_res_img = sample0_img.resize((1440, 900), Image.Resampling.BICUBIC)
@@ -108,13 +123,14 @@ def _evaluate_bundle_in_process(
         warmup=1,
         runs=max(3, latency_runs // 2),
         coarse_to_fine=CoarseToFineConfig(mode="always", crop_size_px=crop_size_px),
+        clear_vision_cache_each_run=True,
     )
 
-    engine.reset_peak_memory()
+    engine.reset_peak_memory(clear_vision_cache=True)
     ctf_cfg = CoarseToFineConfig(mode=coarse_to_fine_mode, crop_size_px=crop_size_px)
     t_eval0 = time.perf_counter()
     report, _ = evaluate_grounding_benchmark(
-        benchmark_name=f"everyday_macos_100_{label}",
+        benchmark_name=f"{eval_shard.stem}_{label}",
         records=eval_records,
         predictor=engine.as_predictor_fn(coord_mode="local", coarse_to_fine=ctf_cfg),
     )
@@ -131,6 +147,7 @@ def _evaluate_bundle_in_process(
         "eval_wall_s": eval_wall_s,
         "eval_memory": eval_mem,
         "latency_1stage_640": lat_1stage,
+        "latency_1stage_cached_640": lat_1stage_cached,
         "latency_2stage_1440": lat_2stage,
         "eval_report": report.to_dict(),
     }
@@ -191,6 +208,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=Path("data/phase3_pilot/eval/everyday_macos_100.parquet"),
     )
     p.add_argument("--crop-size", type=int, default=384)
+    p.add_argument("--coarse-to-fine", choices=["off", "auto", "always"], default="off")
     p.add_argument("--warmup", type=int, default=2)
     p.add_argument("--runs", type=int, default=10)
     p.add_argument(
@@ -236,12 +254,13 @@ def main(argv: list[str] | None = None) -> int:
             args.eval_shard,
             warmup=args.warmup,
             runs=args.runs,
-            coarse_to_fine_mode="off",
+            coarse_to_fine_mode=args.coarse_to_fine,
             crop_size=args.crop_size,
         )
         results.append(res)
         rep = res["eval_report"]
         l1 = res["latency_1stage_640"]
+        l1c = res["latency_1stage_cached_640"]
         l2 = res["latency_2stage_1440"]
         mem = res["eval_memory"]
         disk_mb = res["manifest"].get("disk_mb", {}).get("total", 0.0)
@@ -249,7 +268,7 @@ def main(argv: list[str] | None = None) -> int:
             f"  [{label:14s}] disk={disk_mb:6.1f} MB | weights={res['weights_active_gb']:.2f} GB | "
             f"peak_mlx={mem['peak_mlx_gb']:.2f} GB | rss={mem['rss_gb']:.2f} GB | "
             f"Acc={rep['overall_accuracy']*100:5.1f}% | L2={rep['mean_l2_px']:.2f} px | "
-            f"1-stage p50={l1['p50_ms']['total_ms']:.1f} ms (p95={l1['p95_total_ms']:.1f}) | "
+            f"1-stage p50={l1['p50_ms']['total_ms']:.1f} ms (cached={l1c['p50_ms']['total_ms']:.1f} ms) | "
             f"2-stage 1440+384 p50={l2['p50_ms']['total_ms']:.1f} ms",
             flush=True,
         )

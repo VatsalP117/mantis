@@ -48,9 +48,9 @@ def dhash_hamming_distance(hash_a: str, hash_b: str) -> int:
 
 
 def encode_pil_png(image: Image.Image) -> bytes:
-    """Encode a PIL image to deterministic RGB PNG bytes."""
+    """Encode a PIL image to deterministic lossless RGB PNG bytes (fast compress_level=1)."""
     buf = io.BytesIO()
-    image.convert("RGB").save(buf, format="PNG", optimize=False)
+    image.convert("RGB").save(buf, format="PNG", optimize=False, compress_level=1)
     return buf.getvalue()
 
 

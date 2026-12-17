@@ -12,6 +12,7 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Iterable
 
 from PIL import Image
@@ -276,17 +277,47 @@ def finalize_record_with_image(
     max_width: int | None = None,
     max_height: int | None = None,
     stride: int = 32,
+    image_store_dir: Path | None = None,
+    image_path_base: Path | None = None,
 ) -> GroundingRecord:
-    """Optionally resize PIL image, compute SHA-256 + dHash, and attach PNG bytes."""
+    """Optionally resize PIL image, compute SHA-256 + dHash, and attach PNG bytes or disk path.
+
+    When `image_store_dir` is provided, writes the lossless PNG once under
+    `image_store_dir/<sha[:2]>/<sha>.png` (content-addressed deduplication) and
+    leaves `image_bytes=None` so 100k+ sample corpora stay tiny in Parquet & RAM.
+    """
     img = image.convert("RGB")
     if max_width is not None and max_height is not None:
         img = resize_image_for_mantis(img, max_width=max_width, max_height=max_height, stride=stride)
     png_bytes = encode_pil_png(img)
+    sha256 = compute_image_sha256(png_bytes)
+    dhash = compute_image_dhash(img)
+
+    if image_store_dir is not None:
+        bucket = image_store_dir / sha256[:2]
+        bucket.mkdir(parents=True, exist_ok=True)
+        img_file = bucket / f"{sha256}.png"
+        if not img_file.exists():
+            img_file.write_bytes(png_bytes)
+        if image_path_base is not None:
+            stored_path = str(img_file.relative_to(image_path_base))
+        else:
+            stored_path = str(img_file)
+        return replace(
+            record,
+            width=img.width,
+            height=img.height,
+            image_sha256=sha256,
+            image_dhash=dhash,
+            image_path=stored_path,
+            image_bytes=None,
+        )
+
     return replace(
         record,
         width=img.width,
         height=img.height,
-        image_sha256=compute_image_sha256(png_bytes),
-        image_dhash=compute_image_dhash(img),
+        image_sha256=sha256,
+        image_dhash=dhash,
         image_bytes=png_bytes,
     )
