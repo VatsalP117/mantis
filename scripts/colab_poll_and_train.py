@@ -591,11 +591,18 @@ else:
 
     local_chunks = local_path.parent / f".{local_path.name}_chunks"
     local_chunks.mkdir(parents=True, exist_ok=True)
+    parts: list[str] = list(meta["parts"])
+    total_mb = float(meta.get("size", 0)) / 1e6
+    print(
+        f"[colab] Pulling {remote_path} ({total_mb:.1f} MB across {len(parts)} chunk(s), {chunk_mb} MB each)...",
+        flush=True,
+    )
     try:
-        for part in meta["parts"]:
+        for idx, part in enumerate(parts, start=1):
             lp = local_chunks / part
             ok = False
             for attempt in range(1, max_retries + 1):
+                t_c0 = time.monotonic()
                 try:
                     dl = subprocess.run(
                         [colab_bin, "download", "-s", session_name, f"{remote_chunk_dir}/{part}", str(lp)],
@@ -604,12 +611,20 @@ else:
                         timeout=300,
                     )
                     if dl.returncode == 0 and lp.exists() and lp.stat().st_size > 0:
+                        dt = max(0.01, time.monotonic() - t_c0)
+                        mb = lp.stat().st_size / 1e6
+                        print(
+                            f"[colab]   chunk {idx}/{len(parts)} ({part}): {mb:.1f} MB in {dt:.1f}s ({mb / dt:.1f} MB/s)",
+                            flush=True,
+                        )
                         ok = True
                         break
+                    err_msg = (dl.stderr or dl.stdout or f"exit {dl.returncode}").strip().splitlines()[-1:]
+                    detail = err_msg[0][:140] if err_msg else f"exit {dl.returncode}"
                 except subprocess.TimeoutExpired:
-                    pass
+                    detail = "timeout (300s)"
                 print(
-                    f"[colab warn] Chunk {part} download retry ({attempt}/{max_retries})...",
+                    f"[colab warn] Chunk {part} ({idx}/{len(parts)}) failed ({detail}); retry {attempt}/{max_retries}...",
                     flush=True,
                 )
                 time.sleep(5)
@@ -638,39 +653,77 @@ def _stream_colab_exec(
     code: str,
     *,
     log_file: Path | None = None,
-    idle_timeout: float = 0.0,
+    idle_timeout: float = 120.0,
+    wall_timeout_s: float = 420.0,
+    max_retries: int = 3,
 ) -> int:
-    """Execute Python code on the Colab VM, streaming stdout/stderr live to terminal & log."""
-    cmd = [colab_bin, "exec", "-s", session_name, "--timeout", str(idle_timeout)]
-    proc = subprocess.Popen(
-        cmd,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        bufsize=1,
-    )
-    assert proc.stdin is not None and proc.stdout is not None
-    proc.stdin.write(code)
-    proc.stdin.close()
+    """Execute Python code on the Colab VM with bounded wall-clock timeout and retries."""
+    import threading
 
-    log_fp = None
-    if log_file is not None:
-        log_file.parent.mkdir(parents=True, exist_ok=True)
-        log_fp = log_file.open("a", encoding="utf-8")
+    last_rc = 1
+    for attempt in range(1, max(1, max_retries) + 1):
+        cmd = [colab_bin, "exec", "-s", session_name, "--timeout", str(idle_timeout)]
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+        assert proc.stdin is not None and proc.stdout is not None
+        proc.stdin.write(code)
+        proc.stdin.close()
 
-    try:
-        for line in proc.stdout:
-            sys.stdout.write(line)
-            sys.stdout.flush()
+        log_fp = None
+        if log_file is not None:
+            log_file.parent.mkdir(parents=True, exist_ok=True)
+            log_fp = log_file.open("a", encoding="utf-8")
+
+        captured: list[str] = []
+
+        def _pump() -> None:
+            assert proc.stdout is not None
+            try:
+                for line in proc.stdout:
+                    captured.append(line)
+                    sys.stdout.write(line)
+                    sys.stdout.flush()
+                    if log_fp is not None:
+                        log_fp.write(line)
+                        log_fp.flush()
+            except Exception:
+                pass
+
+        t = threading.Thread(target=_pump, daemon=True)
+        t.start()
+        timed_out = False
+        try:
+            last_rc = proc.wait(timeout=wall_timeout_s)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            proc.kill()
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                pass
+            last_rc = 124
+        finally:
+            t.join(timeout=5)
             if log_fp is not None:
-                log_fp.write(line)
-                log_fp.flush()
-    finally:
-        if log_fp is not None:
-            log_fp.close()
+                log_fp.close()
 
-    return proc.wait()
+        joined = "".join(captured)
+        if last_rc == 0 and "RuntimeError: Connection was lost." not in joined:
+            return 0
+        if attempt < max_retries:
+            reason = f"wall timeout ({wall_timeout_s:.0f}s)" if timed_out else f"exit {last_rc}"
+            print(
+                f"[colab warn] Remote exec failed ({reason}); retrying ({attempt}/{max_retries})...",
+                flush=True,
+            )
+            time.sleep(5)
+    return last_rc
 
 
 def _run_detached_remote_cmd(
@@ -840,6 +893,7 @@ def run_remote_phase4_pipeline(
     data_prep_args: list[str],
     train_extra_args: list[str],
     skip_data_prep: bool = False,
+    pull_only: bool = False,
     install_playwright: bool = False,
     include_pilot_train: bool = False,
     download_evals: bool = False,
@@ -851,40 +905,41 @@ def run_remote_phase4_pipeline(
     local_out_dir = local_artifacts_root / run_name
     local_out_dir.mkdir(parents=True, exist_ok=True)
 
-    with tempfile.TemporaryDirectory(prefix="mantis_bundle_") as tmpdir:
-        bundle_path = Path(tmpdir) / "mantis_bundle.tar.gz"
-        build_workspace_bundle(
-            _REPO_ROOT, bundle_path, include_pilot_train=include_pilot_train
-        )
-        size_mb = bundle_path.stat().st_size / (1024 * 1024)
-        print(f"[colab] Uploading workspace bundle ({size_mb:.2f} MB) to /content/mantis_bundle.tar.gz...", flush=True)
-        up = subprocess.run(
-            [
-                colab_bin,
-                "upload",
-                "-s",
-                session.session_name,
-                str(bundle_path),
-                "/content/mantis_bundle.tar.gz",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=180,
-        )
-        if up.returncode != 0:
-            raise RuntimeError(f"Bundle upload failed: {up.stderr or up.stdout}")
-
     remote_work = "/content/mantis"
     remote_out = f"/content/mantis/outputs/{run_name}"
 
-    pw_block = ""
-    if install_playwright:
-        pw_block = (
-            "subprocess.check_call([sys.executable, '-m', 'pip', 'install', '-q', 'playwright'])\n"
-            "subprocess.check_call([sys.executable, '-m', 'playwright', 'install', '--with-deps', 'chromium'])\n"
-        )
+    if not pull_only:
+        with tempfile.TemporaryDirectory(prefix="mantis_bundle_") as tmpdir:
+            bundle_path = Path(tmpdir) / "mantis_bundle.tar.gz"
+            build_workspace_bundle(
+                _REPO_ROOT, bundle_path, include_pilot_train=include_pilot_train
+            )
+            size_mb = bundle_path.stat().st_size / (1024 * 1024)
+            print(f"[colab] Uploading workspace bundle ({size_mb:.2f} MB) to /content/mantis_bundle.tar.gz...", flush=True)
+            up = subprocess.run(
+                [
+                    colab_bin,
+                    "upload",
+                    "-s",
+                    session.session_name,
+                    str(bundle_path),
+                    "/content/mantis_bundle.tar.gz",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=180,
+            )
+            if up.returncode != 0:
+                raise RuntimeError(f"Bundle upload failed: {up.stderr or up.stdout}")
 
-    bootstrap_code = f"""
+        pw_block = ""
+        if install_playwright:
+            pw_block = (
+                "subprocess.check_call([sys.executable, '-m', 'pip', 'install', '-q', 'playwright'])\n"
+                "subprocess.check_call([sys.executable, '-m', 'playwright', 'install', '--with-deps', 'chromium'])\n"
+            )
+
+        bootstrap_code = f"""
 import os, subprocess, sys, tarfile
 os.makedirs({remote_work!r}, exist_ok=True)
 with tarfile.open('/content/mantis_bundle.tar.gz', 'r:gz') as tf:
@@ -902,59 +957,67 @@ print('[remote] torch:', torch.__version__, 'cuda:', torch.cuda.is_available(),
       'gpu:', torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'none',
       'transformers:', transformers.__version__, flush=True)
 """
-    print("[colab] Bootstrapping remote VM environment & dependencies...", flush=True)
-    rc = _stream_colab_exec(colab_bin, session.session_name, bootstrap_code, log_file=log_file)
-    if rc != 0:
-        raise RuntimeError(f"Remote bootstrap failed with exit code {rc}")
+        print("[colab] Bootstrapping remote VM environment & dependencies...", flush=True)
+        rc = _stream_colab_exec(
+            colab_bin,
+            session.session_name,
+            bootstrap_code,
+            log_file=log_file,
+            idle_timeout=180.0,
+            wall_timeout_s=480.0,
+            max_retries=3,
+        )
+        if rc != 0:
+            raise RuntimeError(f"Remote bootstrap failed with exit code {rc}")
 
-    if not skip_data_prep:
-        prep_cmd = [
+        if not skip_data_prep:
+            prep_cmd = [
+                "python3",
+                "-u",
+                "scripts/phase4_prepare_colab_data.py",
+                "--data-dir",
+                "/content/mantis/data/phase4_colab",
+                "--everyday-eval-parquet",
+                "/content/mantis/data/phase3_pilot/eval/everyday_macos_100.parquet",
+                *data_prep_args,
+            ]
+            print(f"[colab] Running detached data preparation: {' '.join(prep_cmd)}", flush=True)
+            rc = _run_detached_remote_cmd(
+                colab_bin,
+                session.session_name,
+                cwd=remote_work,
+                cmd=prep_cmd,
+                remote_log=f"/content/mantis/logs/{run_name}_prep.log",
+                local_log_file=log_file,
+                poll_interval_s=15.0,
+            )
+            if rc != 0:
+                raise RuntimeError(f"Remote data prep failed with exit code {rc}")
+
+        train_cmd = [
             "python3",
             "-u",
-            "scripts/phase4_prepare_colab_data.py",
-            "--data-dir",
-            "/content/mantis/data/phase4_colab",
-            "--everyday-eval-parquet",
-            "/content/mantis/data/phase3_pilot/eval/everyday_macos_100.parquet",
-            *data_prep_args,
+            "scripts/phase4_train.py",
+            "--preset",
+            preset,
+            "--run-name",
+            run_name,
+            "--output-dir",
+            remote_out,
+            *train_extra_args,
         ]
-        print(f"[colab] Running detached data preparation: {' '.join(prep_cmd)}", flush=True)
+        print(f"[colab] Launching detached training: {' '.join(train_cmd)}", flush=True)
         rc = _run_detached_remote_cmd(
             colab_bin,
             session.session_name,
             cwd=remote_work,
-            cmd=prep_cmd,
-            remote_log=f"/content/mantis/logs/{run_name}_prep.log",
+            cmd=train_cmd,
+            remote_log=f"/content/mantis/logs/{run_name}_train.log",
             local_log_file=log_file,
             poll_interval_s=15.0,
         )
         if rc != 0:
-            raise RuntimeError(f"Remote data prep failed with exit code {rc}")
-
-    train_cmd = [
-        "python3",
-        "-u",
-        "scripts/phase4_train.py",
-        "--preset",
-        preset,
-        "--run-name",
-        run_name,
-        "--output-dir",
-        remote_out,
-        *train_extra_args,
-    ]
-    print(f"[colab] Launching detached training: {' '.join(train_cmd)}", flush=True)
-    rc = _run_detached_remote_cmd(
-        colab_bin,
-        session.session_name,
-        cwd=remote_work,
-        cmd=train_cmd,
-        remote_log=f"/content/mantis/logs/{run_name}_train.log",
-        local_log_file=log_file,
-        poll_interval_s=15.0,
-    )
-    if rc != 0:
-        raise RuntimeError(f"Remote training failed with exit code {rc}")
+            raise RuntimeError(f"Remote training failed with exit code {rc}")
 
     pack_code = f"""
 import os, tarfile
@@ -1019,7 +1082,7 @@ else:
         session.session_name,
         f"{remote_out}/backbone_checkpoint.tar",
         local_backbone,
-        chunk_mb=200,
+        chunk_mb=100,
         max_retries=5,
     )
     if got_backbone and local_backbone.exists() and local_backbone.stat().st_size > 0:
@@ -1065,7 +1128,8 @@ print('[remote] Packaged eval shards:', eval_tar, f'({eval_tar.stat().st_size / 
                 session.session_name,
                 "/content/mantis/data/phase4_colab/eval_shards.tar",
                 local_eval_tar,
-                chunk_mb=200,
+                chunk_mb=100,
+                max_retries=5,
             )
             if got_evals and local_eval_tar.exists():
                 eval_dst = Path("data/phase6b_evals")
@@ -1170,6 +1234,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Skip running `scripts/phase4_prepare_colab_data.py` on the VM.",
     )
     parser.add_argument(
+        "--pull-only",
+        action="store_true",
+        help="Skip upload/bootstrap/data-prep/training and only package+download artifacts from a live session.",
+    )
+    parser.add_argument(
         "--install-playwright",
         action="store_true",
         help="Install Playwright + Chromium on the Colab VM for synthetic data generation.",
@@ -1267,6 +1336,7 @@ def main(argv: list[str] | None = None) -> int:
             data_prep_args=shlex.split(args.data_prep_args),
             train_extra_args=shlex.split(args.train_args),
             skip_data_prep=args.skip_data_prep,
+            pull_only=args.pull_only,
             install_playwright=args.install_playwright,
             include_pilot_train=args.include_pilot_train,
             download_evals=args.download_evals,

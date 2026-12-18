@@ -417,3 +417,30 @@ def test_skydive_vision_cache_and_human_takeover_killswitch() -> None:
     assert "Human takeover" in rep.steps[1].detail
     assert len(clicks_seen) == 1
 
+
+def test_default_bundle_prefers_v2_and_colab_pull_only_flag(tmp_path: Path, monkeypatch) -> None:
+    import mantis.runner.cli as cli_mod
+    from scripts.colab_poll_and_train import parse_args
+
+    v2_6 = tmp_path / "v2_6bit"
+    v2_4 = tmp_path / "v2_4bit"
+    v1_6 = tmp_path / "v1_6bit"
+    v1_4 = tmp_path / "v1_4bit"
+    monkeypatch.setattr(cli_mod, "DEFAULT_V2_BUNDLE_DIR", v2_6)
+    monkeypatch.setattr(cli_mod, "FALLBACK_V2_BUNDLE_DIR", v2_4)
+    monkeypatch.setattr(cli_mod, "DEFAULT_BUNDLE_DIR", v1_6)
+    monkeypatch.setattr(cli_mod, "FALLBACK_BUNDLE_DIR", v1_4)
+
+    v1_6.mkdir()
+    assert cli_mod._resolve_default_bundle() == v1_6
+    v2_4.mkdir()
+    assert cli_mod._resolve_default_bundle() == v2_4
+    v2_6.mkdir()
+    assert cli_mod._resolve_default_bundle() == v2_6
+
+    ns = parse_args(["--reuse-session", "-s", "mantis-v2-final", "--pull-only", "--download-evals"])
+    assert ns.reuse_session is True
+    assert ns.pull_only is True
+    assert ns.download_evals is True
+
+
