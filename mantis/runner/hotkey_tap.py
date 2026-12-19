@@ -17,6 +17,7 @@ from typing import Any, Callable
 KEYCODE_RIGHT_OPTION = 61
 KEYCODE_LEFT_OPTION = 58
 KEYCODE_M = 46
+KEYCODE_ESCAPE = 53
 
 # Modifier bitmasks matching Quartz CGEventFlags
 FLAG_SHIFT = 1 << 17
@@ -69,11 +70,16 @@ class HoldToTalkStateMachine:
 
         Returns:
             "cancel" (if a regular key was pressed during hold-to-talk),
+            "abort" (if bare Esc was pressed for instant plan killswitch),
             "text_bar" (if Cmd+Shift+M was pressed), or None.
         """
         if self.state == "recording":
             self.state = "cancelled"
             return "cancel"
+
+        any_mods = bool(flags & (FLAG_CMD | FLAG_CTRL | FLAG_ALT | FLAG_SHIFT))
+        if keycode == KEYCODE_ESCAPE and not any_mods:
+            return "abort"
 
         cmd_shift = FLAG_CMD | FLAG_SHIFT
         if keycode == KEYCODE_M and (flags & cmd_shift) == cmd_shift and not (flags & (FLAG_ALT | FLAG_CTRL)):
@@ -82,7 +88,7 @@ class HoldToTalkStateMachine:
 
 
 class GlobalHotkeyTap:
-    """Background Quartz CGEventTap listening globally for Hold Right ⌥ and Cmd+Shift+M."""
+    """Background Quartz CGEventTap listening globally for Hold Right ⌥, Cmd+Shift+M, and Esc abort."""
 
     def __init__(
         self,
@@ -91,12 +97,14 @@ class GlobalHotkeyTap:
         on_voice_stop: Callable[[], None],
         on_voice_cancel: Callable[[], None],
         on_text_bar: Callable[[], None],
+        on_abort: Callable[[], None] | None = None,
         trigger_keycode: int = KEYCODE_RIGHT_OPTION,
     ) -> None:
         self.on_voice_start = on_voice_start
         self.on_voice_stop = on_voice_stop
         self.on_voice_cancel = on_voice_cancel
         self.on_text_bar = on_text_bar
+        self.on_abort = on_abort
         self.sm = HoldToTalkStateMachine(trigger_keycode=trigger_keycode)
         self._thread: threading.Thread | None = None
         self._run_loop: Any = None
@@ -158,6 +166,9 @@ class GlobalHotkeyTap:
                     action = self.sm.on_key_down(keycode, flags)
                     if action == "cancel":
                         self.on_voice_cancel()
+                    elif action == "abort":
+                        if self.on_abort is not None:
+                            self.on_abort()
                     elif action == "text_bar":
                         self.on_text_bar()
 
