@@ -66,6 +66,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--effective-batch-size", type=int, default=None)
     parser.add_argument("--micro-batch-size", type=int, default=None)
     parser.add_argument("--eval-every-steps", type=int, default=None)
+    parser.add_argument("--primary-eval", dest="primary_eval_name", default=None)
+    parser.add_argument("--zoom-crop-prob", type=float, default=None)
+    parser.add_argument("--head-lr", type=float, default=None)
+    parser.add_argument("--llm-lr", type=float, default=None)
+    parser.add_argument("--vision-lr", type=float, default=None)
+    parser.add_argument("--num-workers", type=int, default=None)
+    parser.add_argument("--no-grad-ckpt", action="store_true")
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--no-save-backbone", action="store_true")
     args = parser.parse_args(argv)
@@ -114,12 +121,20 @@ def main(argv: list[str] | None = None) -> int:
         "effective_batch_size",
         "micro_batch_size",
         "eval_every_steps",
+        "primary_eval_name",
+        "zoom_crop_prob",
+        "head_lr",
+        "llm_lr",
+        "vision_lr",
+        "num_workers",
         "seed",
     ):
         val = getattr(args, attr)
         if val is not None:
             setattr(cfg, attr, val)
 
+    if args.no_grad_ckpt:
+        cfg.gradient_checkpointing = False
     if args.no_save_backbone:
         cfg.save_backbone = False
 

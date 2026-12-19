@@ -538,6 +538,9 @@ def generate_playwright_records(
     archetypes: Sequence[str] = ARCHETYPES,
     max_targets_per_screen: int = 5,
     source_name: str = "playwright_synth",
+    image_store_dir: Path | None = None,
+    image_path_base: Path | None = None,
+    zoom_crop_ratio: float = 0.0,
 ) -> list[GroundingRecord]:
     """Generate pixel-accurate, occlusion-verified synthetic UI grounding records via Chromium."""
     is_eval = split.startswith("eval")
@@ -594,12 +597,19 @@ def generate_playwright_records(
                     point_norm=(0.5, 0.5),
                 )
                 img_template = finalize_record_with_image(
-                    stub, img, max_width=max_width, max_height=max_height
+                    stub,
+                    img,
+                    max_width=max_width,
+                    max_height=max_height,
+                    image_store_dir=image_store_dir,
+                    image_path_base=image_path_base,
                 )
 
                 rng.shuffle(raw_targets)
                 picked = raw_targets[: min(max_targets_per_screen, num_records - len(records))]
                 for t_idx, target in enumerate(picked):
+                    if len(records) >= num_records:
+                        break
                     # DOM rects are in CSS pixels (viewport_width x viewport_height), invariant to DPR=2!
                     bbox_norm = xyxy_px_to_norm(
                         float(target["x1"]),
@@ -639,6 +649,7 @@ def generate_playwright_records(
                         tags=tuple(dict.fromkeys(tags)),
                         image_sha256=img_template.image_sha256,
                         image_dhash=img_template.image_dhash,
+                        image_path=img_template.image_path,
                         image_bytes=img_template.image_bytes,
                     )
                     cleaned, _ = validate_and_clean_record(
@@ -646,6 +657,22 @@ def generate_playwright_records(
                     )
                     if cleaned is not None:
                         records.append(cleaned)
+                        if not is_eval and zoom_crop_ratio > 0.0 and len(records) < num_records and rng.random() < zoom_crop_ratio:
+                            from mantis.data.zoom_crop import generate_zoom_crop_sample
+
+                            z = generate_zoom_crop_sample(img, cleaned, rng=rng)
+                            if z is not None:
+                                z_img, z_rec = z
+                                records.append(
+                                    finalize_record_with_image(
+                                        z_rec,
+                                        z_img,
+                                        max_width=None,
+                                        max_height=None,
+                                        image_store_dir=image_store_dir,
+                                        image_path_base=image_path_base,
+                                    )
+                                )
 
                 screen_idx += 1
         finally:

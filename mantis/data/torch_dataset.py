@@ -11,6 +11,7 @@ Works in two modes:
 
 from __future__ import annotations
 
+import random
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
@@ -20,28 +21,95 @@ from torch.utils.data import Dataset
 from transformers import Qwen2VLImageProcessorPil
 
 from mantis.data.schema import GroundingRecord, decode_pil_image, read_parquet_shard
+from mantis.data.zoom_crop import ZoomCropConfig, generate_zoom_crop_sample
 
 
 class ParquetGroundingDataset(Dataset[dict[str, Any]]):
-    """Map-style PyTorch Dataset backed by one or more Phase 3 Parquet shards."""
+    """Map-style PyTorch Dataset backed by one or more Phase 3/4/6B Parquet shards.
 
-    def __init__(self, shard_paths: Sequence[str | Path]) -> None:
+    Supports both:
+    - Self-contained Parquet shards with embedded `image_bytes` (deduplicated in RAM by SHA-256), and
+    - Disk-backed Parquet shards where `image_bytes` is empty and `image_path` points to a
+      content-addressed PNG under `image_root` (keeps RAM <200 MB at 150k+ samples).
+    """
+
+    def __init__(
+        self,
+        shard_paths: Sequence[str | Path],
+        *,
+        image_root: str | Path | None = None,
+        zoom_crop_prob: float = 0.0,
+        zoom_crop_config: ZoomCropConfig | None = None,
+        seed: int = 42,
+    ) -> None:
         if not shard_paths:
             raise ValueError("shard_paths must contain at least one Parquet shard")
         self.records: list[GroundingRecord] = []
-        for path in shard_paths:
-            self.records.extend(read_parquet_shard(path, load_image_bytes=True))
+        self._image_store: dict[str, bytes] = {}
+        self._record_roots: list[Path] = []
+        self.zoom_crop_prob = float(zoom_crop_prob)
+        self.zoom_crop_config = zoom_crop_config or ZoomCropConfig()
+        self._base_seed = int(seed)
+
+        explicit_root = Path(image_root) if image_root is not None else None
+        for raw_path in shard_paths:
+            path = Path(raw_path)
+            inferred_root = explicit_root or path.parent.parent
+            loaded = read_parquet_shard(path, load_image_bytes=True)
+            for rec in loaded:
+                if rec.image_bytes is not None:
+                    key = rec.image_sha256 or rec.sample_id
+                    if key not in self._image_store:
+                        self._image_store[key] = rec.image_bytes
+                    # Drop per-record duplicate bytes reference to save RAM on multi-element screens
+                    from dataclasses import replace as _replace
+
+                    rec = _replace(rec, image_bytes=None, image_sha256=key)
+                self.records.append(rec)
+                self._record_roots.append(inferred_root)
         if not self.records:
             raise ValueError("Loaded 0 grounding records from provided shards")
 
     def __len__(self) -> int:
         return len(self.records)
 
+    def _load_pil_image(self, index: int, rec: GroundingRecord) -> Image.Image:
+        if rec.image_bytes is not None:
+            return decode_pil_image(rec.image_bytes)
+        if rec.image_sha256 and rec.image_sha256 in self._image_store:
+            return decode_pil_image(self._image_store[rec.image_sha256])
+        if rec.image_path:
+            p = Path(rec.image_path)
+            if not p.is_absolute():
+                root = self._record_roots[index]
+                candidate = root / p
+                if candidate.is_file():
+                    p = candidate
+                elif (root / "train" / p).is_file():
+                    p = root / "train" / p
+            if p.is_file():
+                with Image.open(p) as im:
+                    return im.convert("RGB")
+        raise ValueError(
+            f"Record {rec.sample_id} has neither embedded image_bytes nor readable image_path ({rec.image_path!r})"
+        )
+
     def __getitem__(self, index: int) -> dict[str, Any]:
         rec = self.records[index]
-        if rec.image_bytes is None:
-            raise ValueError(f"Record {rec.sample_id} is missing embedded image_bytes")
-        image = decode_pil_image(rec.image_bytes)
+        image = self._load_pil_image(index, rec)
+
+        if self.zoom_crop_prob > 0.0 and "zoom_crop" not in rec.tags:
+            rng = random.Random(self._base_seed ^ (index * 1000003) ^ random.getrandbits(32))
+            if rng.random() < self.zoom_crop_prob:
+                cropped = generate_zoom_crop_sample(
+                    image,
+                    rec,
+                    rng=rng,
+                    config=self.zoom_crop_config,
+                )
+                if cropped is not None:
+                    image, rec = cropped
+
         return {
             "sample_id": rec.sample_id,
             "image": image,

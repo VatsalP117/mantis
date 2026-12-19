@@ -140,6 +140,11 @@ def run_menubar_app(
             self._text_field = None
             self._text_delegate = None
 
+            # Skydive-style translucent click-through target reticle pulse
+            self._reticle_panel = None
+            self._reticle_ring = None
+            self._reticle_hide_timer = None
+
             self._perm_timer = None
             return self
 
@@ -150,6 +155,7 @@ def run_menubar_app(
                 self._build_status_bar()
                 self._build_voice_pill()
                 self._build_text_pill()
+                self._build_reticle_panel()
 
                 perms = check_macos_permissions()
                 self._last_ax_ok = bool(perms["accessibility"])
@@ -359,6 +365,84 @@ def run_menubar_app(
 
             pill.setContentView_(bg)
             self._voice_pill = pill
+
+        def _build_reticle_panel(self) -> None:
+            size = 44.0
+            style = (
+                AppKit.NSWindowStyleMaskBorderless
+                | AppKit.NSWindowStyleMaskNonactivatingPanel
+            )
+            panel = AppKit.NSPanel.alloc().initWithContentRect_styleMask_backing_defer_(
+                Foundation.NSMakeRect(0, 0, size, size),
+                style,
+                AppKit.NSBackingStoreBuffered,
+                False,
+            )
+            panel.setOpaque_(False)
+            panel.setBackgroundColor_(AppKit.NSColor.clearColor())
+            panel.setHasShadow_(False)
+            panel.setIgnoresMouseEvents_(True)
+            panel.setHidesOnDeactivate_(False)
+            panel.setLevel_(AppKit.NSStatusWindowLevel)
+            panel.setCollectionBehavior_(
+                AppKit.NSWindowCollectionBehaviorCanJoinAllSpaces
+                | AppKit.NSWindowCollectionBehaviorFullScreenAuxiliary
+                | AppKit.NSWindowCollectionBehaviorStationary
+            )
+            ring = AppKit.NSView.alloc().initWithFrame_(Foundation.NSMakeRect(0, 0, size, size))
+            ring.setWantsLayer_(True)
+            layer = ring.layer()
+            layer.setCornerRadius_(size / 2.0)
+            layer.setBorderWidth_(3.0)
+            layer.setBorderColor_(
+                AppKit.NSColor.colorWithRed_green_blue_alpha_(0.22, 0.74, 0.97, 0.92).CGColor()
+            )
+            layer.setBackgroundColor_(
+                AppKit.NSColor.colorWithRed_green_blue_alpha_(0.22, 0.74, 0.97, 0.16).CGColor()
+            )
+            panel.setContentView_(ring)
+            panel.orderOut_(None)
+            self._reticle_panel = panel
+            self._reticle_ring = ring
+
+        def flashClickReticle_(self, payload: dict[str, Any]) -> None:
+            if self._reticle_panel is None or self._reticle_ring is None:
+                return
+            x_pt = float(payload.get("x_pt", 0.0))
+            y_pt = float(payload.get("y_pt", 0.0))
+            source = str(payload.get("source", "mlx_visual"))
+            screens = AppKit.NSScreen.screens()
+            primary_h = float(screens[0].frame().size.height) if screens else 900.0
+            size = 44.0
+            appkit_x = x_pt - size / 2.0
+            appkit_y = (primary_h - y_pt) - size / 2.0
+
+            layer = self._reticle_ring.layer()
+            if source.startswith("ax:"):
+                # Emerald ring for Layer 1.5 AX clicks
+                border = AppKit.NSColor.colorWithRed_green_blue_alpha_(0.06, 0.73, 0.51, 0.92).CGColor()
+                fill = AppKit.NSColor.colorWithRed_green_blue_alpha_(0.06, 0.73, 0.51, 0.16).CGColor()
+            else:
+                # Sky-blue ring for Layer 2 Mantis MLX visual strikes
+                border = AppKit.NSColor.colorWithRed_green_blue_alpha_(0.22, 0.74, 0.97, 0.95).CGColor()
+                fill = AppKit.NSColor.colorWithRed_green_blue_alpha_(0.22, 0.74, 0.97, 0.18).CGColor()
+            layer.setBorderColor_(border)
+            layer.setBackgroundColor_(fill)
+            self._reticle_panel.setFrameOrigin_(Foundation.NSMakePoint(appkit_x, appkit_y))
+            self._reticle_panel.orderFrontRegardless()
+
+            if self._reticle_hide_timer is not None:
+                self._reticle_hide_timer.invalidate()
+            self._reticle_hide_timer = (
+                Foundation.NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
+                    0.45, self, "hideReticle:", None, False
+                )
+            )
+
+        def hideReticle_(self, _timer: Any) -> None:
+            self._reticle_hide_timer = None
+            if self._reticle_panel is not None:
+                self._reticle_panel.orderOut_(None)
             self._pill_dot = dot
             self._pill_label = lbl
             self._pill_bars = bars
@@ -530,6 +614,13 @@ def run_menubar_app(
                     pointer=pointer,
                     planner=RulePlanner(),
                     profile=profile,
+                    on_click_callback=lambda x_pt, y_pt, src: (
+                        self.performSelectorOnMainThread_withObject_waitUntilDone_(
+                            "flashClickReticle:",
+                            {"x_pt": x_pt, "y_pt": y_pt, "source": src},
+                            False,
+                        )
+                    ),
                 )
                 self.pointer = pointer
                 self.runner = runner

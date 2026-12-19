@@ -31,7 +31,7 @@ from mantis.eval.evaluator import BenchmarkEvalReport, format_eval_report_markdo
 from mantis.model.losses import SpatialPointerLoss, compute_grounding_metrics
 from mantis.model.mantis_model import MantisPointerModel, build_tiny_qwen3_5_config
 from mantis.train.config import HardwareProfile, TrainConfig, resolve_hardware_profile
-from mantis.train.eval_bridge import evaluate_model_on_records
+from mantis.train.eval_bridge import evaluate_model_2stage_on_records, evaluate_model_on_records
 from mantis.train.processor_utils import load_qwen35_processor
 from mantis.train.rlvr import SpatialGRPOConfig, run_spatial_grpo_refinement
 
@@ -102,12 +102,22 @@ def _detect_device_and_profile(config: TrainConfig) -> tuple[torch.device, Hardw
 
     # Apply explicit user overrides from TrainConfig if set
     micro = config.micro_batch_size or profile.micro_batch_size
-    accum = config.grad_accum_steps or max(1, (config.effective_batch_size + micro - 1) // micro)
     grad_ckpt = (
         config.gradient_checkpointing
         if config.gradient_checkpointing is not None
         else profile.gradient_checkpointing
     )
+    # On A100/H100 (40GB+ VRAM), scaled eff_bs>=64 runs ~35% faster with micro_bs=16 and no grad ckpt (~22GB VRAM)
+    if (
+        profile.device_type == "cuda"
+        and profile.vram_gb >= 38.0
+        and config.effective_batch_size >= 64
+        and config.micro_batch_size is None
+        and config.gradient_checkpointing is None
+    ):
+        micro = 16
+        grad_ckpt = False
+    accum = config.grad_accum_steps or max(1, (config.effective_batch_size + micro - 1) // micro)
     resolved = HardwareProfile(
         device_type=profile.device_type,
         gpu_name=profile.gpu_name,
@@ -319,31 +329,66 @@ class MantisTrainer:
             eval_splits[name] = read_parquet_shard(p, load_image_bytes=True)
         return eval_splits
 
+    def _select_primary_score(self, reports: dict[str, BenchmarkEvalReport]) -> float:
+        if not reports:
+            return -1.0
+        if self.config.primary_eval_name == "composite":
+            ev = reports.get("everyday_macos_100")
+            ss = reports.get("screenspot_v2")
+            if ev is not None and ss is not None:
+                return 0.5 * ev.overall_accuracy + 0.5 * ss.overall_accuracy
+            if ev is not None:
+                return ev.overall_accuracy
+            if ss is not None:
+                return ss.overall_accuracy
+        primary = reports.get(self.config.primary_eval_name) or next(iter(reports.values()))
+        return primary.overall_accuracy
+
     def evaluate_all(
         self,
         eval_splits: dict[str, list[GroundingRecord]],
         *,
         tag: str,
         global_step: int,
+        include_native_2stage: bool = False,
     ) -> dict[str, BenchmarkEvalReport]:
         reports: dict[str, BenchmarkEvalReport] = {}
         for name, records in eval_splits.items():
-            rep, _ = evaluate_model_on_records(
-                name,
-                records,
-                model=self.model,
-                collator=self.collator,
-                device=self.device,
-                batch_size=self.config.eval_batch_size,
-                coord_mode="local",
-                amp_dtype=self.amp_dtype,
-                local_window_radius=self.config.local_window_radius,
-            )
-            reports[name] = rep
+            is_native = name.endswith("_native")
+            if is_native:
+                if not include_native_2stage:
+                    continue
+                bench_key = f"{name}_2stage"
+                rep, _ = evaluate_model_2stage_on_records(
+                    bench_key,
+                    records,
+                    model=self.model,
+                    collator=self.collator,
+                    device=self.device,
+                    batch_size=self.config.eval_batch_size,
+                    coord_mode="local",
+                    amp_dtype=self.amp_dtype,
+                    local_window_radius=self.config.local_window_radius,
+                    crop_size_px=self.config.eval_2stage_crop_size,
+                )
+            else:
+                bench_key = name
+                rep, _ = evaluate_model_on_records(
+                    name,
+                    records,
+                    model=self.model,
+                    collator=self.collator,
+                    device=self.device,
+                    batch_size=self.config.eval_batch_size,
+                    coord_mode="local",
+                    amp_dtype=self.amp_dtype,
+                    local_window_radius=self.config.local_window_radius,
+                )
+            reports[bench_key] = rep
             micro = rep.by_tag.get("micro_target")
             micro_str = f" | micro_acc={micro.accuracy * 100:.1f}%" if micro else ""
             print(
-                f"[eval:{tag} step={global_step}] {name}: "
+                f"[eval:{tag} step={global_step}] {bench_key}: "
                 f"in_box_acc={rep.overall_accuracy * 100:.1f}% | "
                 f"mean_l2={rep.mean_l2_px:.1f}px{micro_str}",
                 flush=True,
@@ -353,7 +398,7 @@ class MantisTrainer:
                     "event": "eval",
                     "tag": tag,
                     "step": global_step,
-                    "benchmark": name,
+                    "benchmark": bench_key,
                     "overall_accuracy": rep.overall_accuracy,
                     "mean_l2_px": rep.mean_l2_px,
                     "micro_target_accuracy": micro.accuracy if micro else None,
@@ -538,12 +583,16 @@ class MantisTrainer:
                 and global_step % self.config.eval_every_steps == 0
             ):
                 reps = self.evaluate_all(eval_splits, tag=stage_name, global_step=global_step)
-                primary = reps.get(self.config.primary_eval_name) or next(iter(reps.values()))
-                if primary.overall_accuracy >= best_acc:
-                    best_acc = primary.overall_accuracy
+                score = self._select_primary_score(reps)
+                if score >= best_acc:
+                    best_acc = score
                     best_dir = self.save_checkpoint(
                         self.output_dir / "best",
-                        save_full_backbone=False,
+                        save_full_backbone=(
+                            stage_name != "stage_a_warmup"
+                            and self.config.save_backbone
+                            and not self.config.tiny_backbone
+                        ),
                     )
 
             if self.config.save_every_steps > 0 and global_step % self.config.save_every_steps == 0:
@@ -557,7 +606,11 @@ class MantisTrainer:
         if self.device.type == "cuda":
             torch.cuda.reset_peak_memory_stats(self.device)
 
-        dataset = ParquetGroundingDataset(self.config.train_shards)
+        dataset = ParquetGroundingDataset(
+            self.config.train_shards,
+            zoom_crop_prob=self.config.zoom_crop_prob,
+            seed=self.config.seed,
+        )
         loader = DataLoader(
             dataset,
             batch_size=self.hardware.micro_batch_size,
@@ -664,16 +717,19 @@ class MantisTrainer:
             )
 
         post_sft_reports = (
-            self.evaluate_all(eval_splits, tag="post_sft", global_step=global_step)
+            self.evaluate_all(
+                eval_splits,
+                tag="post_sft",
+                global_step=global_step,
+                include_native_2stage=True,
+            )
             if eval_splits
             else {}
         )
         if post_sft_reports:
-            primary = post_sft_reports.get(self.config.primary_eval_name) or next(
-                iter(post_sft_reports.values())
-            )
-            if primary.overall_accuracy >= best_acc:
-                best_acc = primary.overall_accuracy
+            score = self._select_primary_score(post_sft_reports)
+            if score >= best_acc:
+                best_acc = score
                 best_dir = self.save_checkpoint(
                     self.output_dir / "best",
                     save_full_backbone=(self.config.save_backbone and not self.config.tiny_backbone),
@@ -735,7 +791,12 @@ class MantisTrainer:
             )
 
         final_reports = (
-            self.evaluate_all(eval_splits, tag="final", global_step=global_step + self.config.rlvr_steps)
+            self.evaluate_all(
+                eval_splits,
+                tag="final",
+                global_step=global_step + self.config.rlvr_steps,
+                include_native_2stage=True,
+            )
             if (eval_splits and self.config.rlvr_steps > 0)
             else post_sft_reports
         )
@@ -746,12 +807,13 @@ class MantisTrainer:
             save_full_backbone=(self.config.save_backbone and not self.config.tiny_backbone),
         )
         if final_reports:
-            primary_final = final_reports.get(self.config.primary_eval_name) or next(
-                iter(final_reports.values())
-            )
-            if primary_final.overall_accuracy >= best_acc:
-                best_acc = primary_final.overall_accuracy
-                best_dir = self.save_checkpoint(self.output_dir / "best", save_full_backbone=False)
+            score_final = self._select_primary_score(final_reports)
+            if score_final >= best_acc:
+                best_acc = score_final
+                best_dir = self.save_checkpoint(
+                    self.output_dir / "best",
+                    save_full_backbone=(self.config.save_backbone and not self.config.tiny_backbone),
+                )
 
         elapsed_s = round(time.perf_counter() - t0, 2)
         peak_vram_gb = round(
