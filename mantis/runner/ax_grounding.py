@@ -12,6 +12,7 @@ so they are 100% unit-testable in headless CI.
 
 from __future__ import annotations
 
+import math
 import re
 import time
 from collections import deque
@@ -145,6 +146,35 @@ class AXMatchResult:
     confidence: float
     strategy: str  # "ordinal_link" | "ordinal_tab" | "search_input" | "address_bar" | "tab_name" | "label_match"
     elapsed_ms: float = 0.0
+    candidates: tuple[LiveAXElement, ...] = ()
+    ambiguous: bool = False
+
+
+def _distinct_ambiguous_candidates(
+    ranked: Sequence[tuple[LiveAXElement, float]],
+    *,
+    min_score: float,
+    ambiguity_margin: float = 0.06,
+    min_separation_pt: float = 24.0,
+    max_candidates: int = 5,
+) -> tuple[tuple[LiveAXElement, ...], bool]:
+    """Extract spatially distinct close-scoring candidates for Mantis v2 disambiguation."""
+    if not ranked:
+        return (), False
+    top_el, top_score = ranked[0]
+    distinct: list[LiveAXElement] = [top_el]
+    for el, score in ranked[1:]:
+        if score < min_score or (top_score - score) > ambiguity_margin:
+            break
+        cx, cy = el.center_pt
+        if all(
+            math.hypot(cx - prev.center_pt[0], cy - prev.center_pt[1]) >= min_separation_pt
+            for prev in distinct
+        ):
+            distinct.append(el)
+            if len(distinct) >= max_candidates:
+                break
+    return tuple(distinct), len(distinct) >= 2
 
 
 def _tokenize(text: str) -> list[str]:
@@ -330,11 +360,20 @@ def match_ax_element(
         tab_query = m_tab.group(1).strip()
         if tab_query not in ("new", "this", "the", "current", "next", "previous", "last", "closed"):
             tabs = [e for e in visible if _is_tab_element(e) and e.label]
-            best_tab = _best_label_match(tabs, tab_query, role_hint="tab")
-            if best_tab is not None and best_tab[1] >= 0.65:
-                el, score = best_tab
+            ranked_tabs = _ranked_label_matches(tabs, tab_query, role_hint="tab")
+            if ranked_tabs and ranked_tabs[0][1] >= 0.65:
+                el, score = ranked_tabs[0]
+                cands, ambiguous = _distinct_ambiguous_candidates(ranked_tabs, min_score=0.65)
                 cx, cy = el.center_pt
-                return AXMatchResult(el, cx, cy, round(min(0.98, score), 3), "tab_name")
+                return AXMatchResult(
+                    el,
+                    cx,
+                    cy,
+                    round(min(0.98, score), 3),
+                    "tab_name",
+                    candidates=cands,
+                    ambiguous=ambiguous,
+                )
 
     # 4. General fuzzy label + role-aware matching across all visible interactive elements
     role_hint: str | None = None
@@ -364,14 +403,23 @@ def match_ax_element(
     if prefer_input and role_hint is None:
         role_hint = "input"
 
-    best = _best_label_match(visible, query_for_match, role_hint=role_hint)
-    if best is None:
+    ranked = _ranked_label_matches(visible, query_for_match, role_hint=role_hint)
+    if not ranked:
         return None
-    el, score = best
+    el, score = ranked[0]
     if score < min_score:
         return None
+    cands, ambiguous = _distinct_ambiguous_candidates(ranked, min_score=min_score)
     cx, cy = el.center_pt
-    return AXMatchResult(el, cx, cy, round(min(0.99, score), 3), "label_match")
+    return AXMatchResult(
+        el,
+        cx,
+        cy,
+        round(min(0.99, score), 3),
+        "label_match",
+        candidates=cands,
+        ambiguous=ambiguous,
+    )
 
 
 def _role_matches_hint(el: LiveAXElement, hint: str | None) -> bool:
@@ -392,19 +440,18 @@ def _role_matches_hint(el: LiveAXElement, hint: str | None) -> bool:
     return False
 
 
-def _best_label_match(
+def _ranked_label_matches(
     elements: Sequence[LiveAXElement],
     query: str,
     *,
     role_hint: str | None = None,
-) -> tuple[LiveAXElement, float] | None:
+) -> list[tuple[LiveAXElement, float]]:
     q_norm = " ".join(_tokenize(query))
     q_tokens = set(_tokenize(query))
     if not q_tokens:
-        return None
+        return []
 
-    best_el: LiveAXElement | None = None
-    best_score = 0.0
+    scored: list[tuple[LiveAXElement, float]] = []
 
     for el in elements:
         cand_raw = el.label or el.extra_text
@@ -444,13 +491,59 @@ def _best_label_match(
         if el.in_web_area and role_hint != "tab":
             score += 0.02
 
-        if score > best_score:
-            best_score = score
-            best_el = el
+        scored.append((el, score))
 
-    if best_el is None:
+    scored.sort(key=lambda item: item[1], reverse=True)
+    return scored
+
+
+def _best_label_match(
+    elements: Sequence[LiveAXElement],
+    query: str,
+    *,
+    role_hint: str | None = None,
+) -> tuple[LiveAXElement, float] | None:
+    ranked = _ranked_label_matches(elements, query, role_hint=role_hint)
+    return ranked[0] if ranked else None
+
+
+def select_ax_candidate_near_point(
+    candidates: Sequence[LiveAXElement],
+    x_pt: float,
+    y_pt: float,
+    *,
+    max_snap_distance_pt: float = 120.0,
+) -> LiveAXElement | None:
+    """Disambiguate multiple AX candidates using Mantis v2's visual click `(x_pt, y_pt)`.
+
+    Prefers a candidate whose bounding box directly contains `(x_pt, y_pt)`; otherwise
+    picks the closest candidate center within `max_snap_distance_pt`, returning `None`
+    if Mantis v2 points far away from all AX candidates.
+    """
+    if not candidates:
         return None
-    return best_el, best_score
+    # 1. Direct bounding-box containment (smallest area wins if nested)
+    containing: list[tuple[float, LiveAXElement]] = []
+    for el in candidates:
+        ex, ey, ew, eh = el.frame_pt
+        if ex - 4.0 <= x_pt <= ex + ew + 4.0 and ey - 4.0 <= y_pt <= ey + eh + 4.0:
+            containing.append((ew * eh, el))
+    if containing:
+        containing.sort(key=lambda item: item[0])
+        return containing[0][1]
+
+    # 2. Nearest center within snap radius
+    best_el: LiveAXElement | None = None
+    best_dist = float("inf")
+    for el in candidates:
+        cx, cy = el.center_pt
+        d = math.hypot(cx - x_pt, cy - y_pt)
+        if d < best_dist:
+            best_dist = d
+            best_el = el
+    if best_el is not None and best_dist <= max_snap_distance_pt:
+        return best_el
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -603,6 +696,26 @@ def capture_live_ax_elements(
         return [], app_name, round((time.perf_counter() - t0) * 1000.0, 2)
 
 
+def get_focused_ax_signature() -> tuple[str, str, str, tuple[float, float, float, float] | None] | None:
+    """Lightweight (<1 ms) snapshot of the currently focused macOS AX element for post-click verify."""
+    try:
+        import ApplicationServices  # type: ignore[import-not-found]
+
+        if not bool(ApplicationServices.AXIsProcessTrusted()):
+            return None
+        sys_wide = ApplicationServices.AXUIElementCreateSystemWide()
+        focused = _ax_attr(sys_wide, "AXFocusedUIElement")
+        if focused is None:
+            return None
+        role = str(_ax_attr(focused, "AXRole") or "")
+        title = str(_ax_attr(focused, "AXTitle") or _ax_attr(focused, "AXDescription") or "")[:80]
+        val = str(_ax_attr(focused, "AXValue") or "")[:80]
+        frame = _ax_frame_pt(focused)
+        return (role, title, val, frame)
+    except Exception:
+        return None
+
+
 def resolve_live_ax_target(
     target: str,
     *,
@@ -625,4 +738,6 @@ def resolve_live_ax_target(
         confidence=match.confidence,
         strategy=match.strategy,
         elapsed_ms=elapsed_ms,
+        candidates=match.candidates,
+        ambiguous=match.ambiguous,
     )

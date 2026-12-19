@@ -11,6 +11,7 @@ Connects:
 from __future__ import annotations
 
 import math
+import threading
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -18,8 +19,20 @@ from typing import Any, Callable, Protocol
 
 from PIL import Image
 
-from mantis.mlx.runtime import CoarseToFineConfig, CoarseToFineMode, PointerClickResult
-from mantis.runner.ax_grounding import AXMatchResult, resolve_live_ax_target
+from mantis.mlx.runtime import (
+    CoarseToFineConfig,
+    CoarseToFineMode,
+    PointerClickResult,
+    compute_frame_signature,
+    compute_local_patch_diff,
+    frame_diff_ratio,
+)
+from mantis.runner.ax_grounding import (
+    AXMatchResult,
+    get_focused_ax_signature,
+    resolve_live_ax_target,
+    select_ax_candidate_near_point,
+)
 from mantis.runner.macos_os import (
     DryRunMacOSBackend,
     LiveMacOSBackend,
@@ -53,15 +66,19 @@ class StepExecutionLog:
 
     index: int
     kind: str
-    status: str  # "ok" | "dry_run" | "blocked" | "denied" | "skipped" | "error"
+    status: str  # "ok" | "dry_run" | "blocked" | "denied" | "skipped" | "aborted" | "error"
     duration_ms: float
     detail: str
     click_xy_norm: tuple[float, float] | None = None
     click_xy_pt: tuple[float, float] | None = None
     confidence: float | None = None
-    grounding_source: str | None = None  # "ax:<strategy>" | "mlx_visual"
+    grounding_source: str | None = None  # "ax:<strategy>" | "ax_disambiguated:<strategy>" | "mlx_visual" | "mlx_visual_disambiguated"
     overlay_path: str | None = None
     used_coarse_to_fine: bool = False
+    timings_ms: dict[str, float] = field(default_factory=dict)
+    verified: bool | None = None
+    retried: bool = False
+    retry_source: str | None = None
 
 
 @dataclass(frozen=True)
@@ -89,8 +106,32 @@ class TaskExecutionReport:
 
 
 AXResolverFn = Callable[[str, bool], AXMatchResult | None]
+AXStateFn = Callable[[], Any]
 CursorPosFn = Callable[[], tuple[float, float] | None]
 ClickReticleCallback = Callable[[float, float, str], None]
+DestructivePreviewCallback = Callable[[float, float, str, str], None]
+DestructivePreviewClearCallback = Callable[[], None]
+
+
+@dataclass
+class _GroundedTarget:
+    x_pt: float
+    y_pt: float
+    click_xy_norm: tuple[float, float] | None
+    confidence: float | None
+    grounding_source: str
+    used_coarse_to_fine: bool
+    captured_image: Image.Image | None = None
+    captured_region: ScreenRegion | None = None
+    pred: PointerClickResult | None = None
+    capture_ms: float = 0.0
+    ground_ms: float = 0.0
+
+
+def _screen_pt_to_norm(x_pt: float, y_pt: float, region: ScreenRegion) -> tuple[float, float]:
+    xn = (float(x_pt) - region.origin_x_pt) / max(1.0, region.width_pt)
+    yn = (float(y_pt) - region.origin_y_pt) / max(1.0, region.height_pt)
+    return min(max(xn, 0.0), 1.0), min(max(yn, 0.0), 1.0)
 
 
 def _default_macos_cursor_pos() -> tuple[float, float] | None:
@@ -120,9 +161,17 @@ class MantisEverydayRunner:
         allow_sensitive_apps: bool = False,
         use_ax_grounding: bool = True,
         ax_resolver: AXResolverFn | None = None,
+        ax_state_fn: AXStateFn | None = None,
         cursor_pos_fn: CursorPosFn | None = None,
         takeover_threshold_pt: float = 45.0,
+        abort_event: threading.Event | None = None,
         on_click_callback: ClickReticleCallback | None = None,
+        on_destructive_preview_callback: DestructivePreviewCallback | None = None,
+        on_destructive_preview_clear_callback: DestructivePreviewClearCallback | None = None,
+        verify_clicks: bool = True,
+        verify_settle_s: float = 0.12,
+        verify_local_diff_threshold: float = 0.008,
+        verify_global_diff_threshold: float = 0.003,
     ) -> None:
         self.pointer = pointer
         self.planner: PlannerBackend = planner or RulePlanner()
@@ -133,9 +182,29 @@ class MantisEverydayRunner:
         self.ax_resolver: AXResolverFn = ax_resolver or (
             lambda target, prefer_input: resolve_live_ax_target(target, prefer_input=prefer_input)
         )
+        self.ax_state_fn: AXStateFn | None = ax_state_fn
         self.cursor_pos_fn: CursorPosFn | None = cursor_pos_fn
         self.takeover_threshold_pt = float(takeover_threshold_pt)
+        self.abort_event: threading.Event | None = abort_event
         self.on_click_callback = on_click_callback
+        self.on_destructive_preview_callback = on_destructive_preview_callback
+        self.on_destructive_preview_clear_callback = on_destructive_preview_clear_callback
+        self.verify_clicks = bool(verify_clicks)
+        self.verify_settle_s = max(0.0, float(verify_settle_s))
+        self.verify_local_diff_threshold = float(verify_local_diff_threshold)
+        self.verify_global_diff_threshold = float(verify_global_diff_threshold)
+
+    def _is_aborted(self, active_abort: threading.Event | None) -> bool:
+        return bool(active_abort is not None and active_abort.is_set())
+
+    def _sleep_interruptible(self, seconds: float, active_abort: threading.Event | None) -> bool:
+        """Sleep up to `seconds`, waking within 25 ms if `active_abort` fires. Returns True if aborted."""
+        if seconds <= 0.0:
+            return self._is_aborted(active_abort)
+        if active_abort is None:
+            time.sleep(seconds)
+            return False
+        return bool(active_abort.wait(timeout=seconds))
 
     def click_anything(
         self,
@@ -147,8 +216,9 @@ class MantisEverydayRunner:
         image: Image.Image | None = None,
         overlay_path: str | Path | None = None,
         confirm_fn: ConfirmFn | None = None,
+        abort_event: threading.Event | None = None,
     ) -> TaskExecutionReport:
-        """Bucket 1: Instant 1-step visual click (`~235 ms`)."""
+        """Bucket 1: Instant 1-step visual click (`~235 ms` fresh / `~15-45 ms` cached)."""
         step = ActionStep(kind="click", target=target, coarse_to_fine=coarse_to_fine)
         plan = ActionPlan(
             intent=target,
@@ -166,6 +236,7 @@ class MantisEverydayRunner:
             overlay_dir=overlay_dir,
             explicit_overlay_path=Path(overlay_path) if overlay_path else None,
             confirm_fn=confirm_fn,
+            abort_event=abort_event,
         )
         return report
 
@@ -178,6 +249,7 @@ class MantisEverydayRunner:
         static_image: Image.Image | None = None,
         overlay_dir: str | Path | None = None,
         confirm_fn: ConfirmFn | None = None,
+        abort_event: threading.Event | None = None,
     ) -> TaskExecutionReport:
         """Plan via System 2 and execute via OS Primitives + System 1."""
         plan = self.planner.plan(intent, profile=self.profile)
@@ -188,6 +260,7 @@ class MantisEverydayRunner:
             static_image=static_image,
             overlay_dir=Path(overlay_dir) if overlay_dir else None,
             confirm_fn=confirm_fn,
+            abort_event=abort_event,
         )
 
     def execute_plan(
@@ -200,9 +273,11 @@ class MantisEverydayRunner:
         overlay_dir: Path | None = None,
         explicit_overlay_path: Path | None = None,
         confirm_fn: ConfirmFn | None = None,
+        abort_event: threading.Event | None = None,
     ) -> TaskExecutionReport:
-        """Execute an ActionPlan step-by-step with safety guardrails enforced on every step."""
+        """Execute an ActionPlan step-by-step with safety guardrails & Skydive abort hooks."""
         t_all0 = time.perf_counter()
+        active_abort = abort_event if abort_event is not None else self.abort_event
         backend: MacOSBackend
         if dry_run:
             if isinstance(self.os_backend, DryRunMacOSBackend):
@@ -221,12 +296,28 @@ class MantisEverydayRunner:
         succeeded = True
         last_synthetic_pt: tuple[float, float] | None = None
         live_cursor_fn = self.cursor_pos_fn or (None if dry_run else _default_macos_cursor_pos)
+        is_static_dry_run = (static_image is not None) or (
+            isinstance(backend, DryRunMacOSBackend) and backend.static_image is not None
+        )
 
         for idx, step in enumerate(plan.steps):
             t_step0 = time.perf_counter()
 
-            # Skydive-style human takeover killswitch: if user moved the mouse after a
-            # prior synthetic click in a multi-step plan, immediately yield control.
+            # 1. Global Esc instant-abort hook
+            if self._is_aborted(active_abort):
+                logs.append(
+                    StepExecutionLog(
+                        index=idx,
+                        kind=step.kind,
+                        status="aborted",
+                        duration_ms=round((time.perf_counter() - t_step0) * 1000.0, 2),
+                        detail="Esc instant-abort triggered; stopped plan cleanly",
+                    )
+                )
+                succeeded = False
+                break
+
+            # 2. Skydive-style human takeover killswitch (mouse moved >45 pt since last click)
             if idx > 0 and last_synthetic_pt is not None and live_cursor_fn is not None:
                 cur_pt = live_cursor_fn()
                 if cur_pt is not None:
@@ -246,6 +337,7 @@ class MantisEverydayRunner:
                         )
                         succeeded = False
                         break
+
             front_app = backend.get_frontmost_app()
             safety = assess_step_safety(
                 step,
@@ -266,9 +358,59 @@ class MantisEverydayRunner:
                 succeeded = False
                 break
 
+            pregrounded: _GroundedTarget | None = None
             if safety.requires_confirmation:
-                # Default-safe: if no confirm_fn is provided in live mode, refuse to proceed
-                approved = confirm_fn(step, safety.reasons) if confirm_fn is not None else dry_run
+                # Skydive destructive preview reticle: ground target BEFORE confirmation so the
+                # translucent target ring highlights the exact button (`Send`/`Submit`/`Delete`/`Pay`).
+                preview_shown = False
+                if (
+                    step.kind in ("click", "fill_field")
+                    and confirm_fn is not None
+                    and self.on_destructive_preview_callback is not None
+                    and self.pointer is not None
+                ):
+                    try:
+                        pregrounded = self._ground_target(
+                            step=step,
+                            backend=backend,
+                            window_only=window_only,
+                            is_static_dry_run=is_static_dry_run,
+                        )
+                        self.on_destructive_preview_callback(
+                            pregrounded.x_pt,
+                            pregrounded.y_pt,
+                            step.target or "",
+                            pregrounded.grounding_source,
+                        )
+                        preview_shown = True
+                    except Exception:
+                        pregrounded = None
+
+                try:
+                    # Default-safe: if no confirm_fn is provided in live mode, refuse to proceed
+                    approved = confirm_fn(step, safety.reasons) if confirm_fn is not None else dry_run
+                finally:
+                    if preview_shown and self.on_destructive_preview_clear_callback is not None:
+                        try:
+                            self.on_destructive_preview_clear_callback()
+                        except Exception:
+                            pass
+
+                if self._is_aborted(active_abort):
+                    logs.append(
+                        StepExecutionLog(
+                            index=idx,
+                            kind=step.kind,
+                            status="aborted",
+                            duration_ms=round((time.perf_counter() - t_step0) * 1000.0, 2),
+                            detail="Esc instant-abort triggered during confirmation",
+                            click_xy_pt=(pregrounded.x_pt, pregrounded.y_pt) if pregrounded else None,
+                            grounding_source=pregrounded.grounding_source if pregrounded else None,
+                        )
+                    )
+                    succeeded = False
+                    break
+
                 if not approved:
                     logs.append(
                         StepExecutionLog(
@@ -277,6 +419,8 @@ class MantisEverydayRunner:
                             status="denied",
                             duration_ms=round((time.perf_counter() - t_step0) * 1000.0, 2),
                             detail=f"User declined confirmation: {'; '.join(safety.reasons)}",
+                            click_xy_pt=(pregrounded.x_pt, pregrounded.y_pt) if pregrounded else None,
+                            grounding_source=pregrounded.grounding_source if pregrounded else None,
                         )
                     )
                     succeeded = False
@@ -291,6 +435,9 @@ class MantisEverydayRunner:
                 has_static_image=(static_image is not None),
                 overlay_dir=overlay_dir,
                 explicit_overlay_path=explicit_overlay_path if len(plan.steps) == 1 else None,
+                is_destructive=safety.requires_confirmation,
+                pregrounded=pregrounded,
+                active_abort=active_abort,
             )
             logs.append(step_log)
             if step_log.click_xy_pt is not None and step_log.status in ("ok", "dry_run"):
@@ -310,6 +457,138 @@ class MantisEverydayRunner:
             steps=tuple(logs),
         )
 
+    def _ground_target(
+        self,
+        *,
+        step: ActionStep,
+        backend: MacOSBackend,
+        window_only: bool,
+        is_static_dry_run: bool,
+    ) -> _GroundedTarget:
+        target = step.target or ""
+        prefer_input = bool(step.prefer_input or step.kind == "fill_field")
+        capture_ms = 0.0
+        ground_ms = 0.0
+
+        # Layer 1.5: Try live macOS Accessibility tree first (~30-60 ms, exact boxes)
+        ax_match: AXMatchResult | None = None
+        if self.use_ax_grounding and not is_static_dry_run:
+            t_ax0 = time.perf_counter()
+            ax_match = self.ax_resolver(target, prefer_input)
+            ground_ms += (time.perf_counter() - t_ax0) * 1000.0
+
+        if ax_match is not None:
+            # Ambiguous Layer 1.5 AX match (multiple close candidates) -> disambiguate with Mantis v2!
+            if ax_match.ambiguous and len(ax_match.candidates) >= 2 and self.pointer is not None:
+                t_c0 = time.perf_counter()
+                img, region = backend.capture(window_only=window_only)
+                capture_ms += (time.perf_counter() - t_c0) * 1000.0
+
+                t_g0 = time.perf_counter()
+                pred = self.pointer.predict(
+                    img,
+                    target,
+                    coarse_to_fine=step.coarse_to_fine,
+                )
+                ground_ms += (time.perf_counter() - t_g0) * 1000.0
+                vx_pt, vy_pt = norm_to_screen_pt(pred.x_norm, pred.y_norm, region)
+                picked = select_ax_candidate_near_point(ax_match.candidates, vx_pt, vy_pt)
+                if picked is not None:
+                    px_pt, py_pt = picked.center_pt
+                    return _GroundedTarget(
+                        x_pt=px_pt,
+                        y_pt=py_pt,
+                        click_xy_norm=_screen_pt_to_norm(px_pt, py_pt, region),
+                        confidence=pred.window_prob,
+                        grounding_source=f"ax_disambiguated:{ax_match.strategy}",
+                        used_coarse_to_fine=pred.used_coarse_to_fine,
+                        captured_image=img,
+                        captured_region=region,
+                        pred=pred,
+                        capture_ms=capture_ms,
+                        ground_ms=ground_ms,
+                    )
+                return _GroundedTarget(
+                    x_pt=vx_pt,
+                    y_pt=vy_pt,
+                    click_xy_norm=(pred.x_norm, pred.y_norm),
+                    confidence=pred.window_prob,
+                    grounding_source="mlx_visual_disambiguated",
+                    used_coarse_to_fine=pred.used_coarse_to_fine,
+                    captured_image=img,
+                    captured_region=region,
+                    pred=pred,
+                    capture_ms=capture_ms,
+                    ground_ms=ground_ms,
+                )
+
+            return _GroundedTarget(
+                x_pt=ax_match.x_pt,
+                y_pt=ax_match.y_pt,
+                click_xy_norm=None,
+                confidence=ax_match.confidence,
+                grounding_source=f"ax:{ax_match.strategy}",
+                used_coarse_to_fine=False,
+                capture_ms=capture_ms,
+                ground_ms=ground_ms,
+            )
+
+        # Layer 2: Mantis v2 6-bit MLX visual pointer (~245 ms fresh / ~13-45 ms cached)
+        t_c0 = time.perf_counter()
+        img, region = backend.capture(window_only=window_only)
+        capture_ms += (time.perf_counter() - t_c0) * 1000.0
+
+        t_g0 = time.perf_counter()
+        pred = self.pointer.predict(
+            img,
+            target,
+            coarse_to_fine=step.coarse_to_fine,
+        )
+        ground_ms += (time.perf_counter() - t_g0) * 1000.0
+        x_pt, y_pt = norm_to_screen_pt(pred.x_norm, pred.y_norm, region)
+        return _GroundedTarget(
+            x_pt=x_pt,
+            y_pt=y_pt,
+            click_xy_norm=(pred.x_norm, pred.y_norm),
+            confidence=pred.window_prob,
+            grounding_source="mlx_visual",
+            used_coarse_to_fine=pred.used_coarse_to_fine,
+            captured_image=img,
+            captured_region=region,
+            pred=pred,
+            capture_ms=capture_ms,
+            ground_ms=ground_ms,
+        )
+
+    def _did_ui_change(
+        self,
+        *,
+        before_img: Image.Image,
+        after_img: Image.Image,
+        click_xy_norm: tuple[float, float],
+        before_app: str | None,
+        after_app: str | None,
+        before_ax_state: Any,
+        after_ax_state: Any,
+    ) -> bool:
+        if before_app != after_app:
+            return True
+        if before_ax_state is not None and after_ax_state is not None and before_ax_state != after_ax_state:
+            return True
+        local_diff = compute_local_patch_diff(
+            before_img,
+            after_img,
+            click_xy_norm[0],
+            click_xy_norm[1],
+            patch_radius_px=48,
+        )
+        if local_diff >= self.verify_local_diff_threshold:
+            return True
+        sig_before = compute_frame_signature(before_img, menu_bar_mask_fraction=0.045)
+        sig_after = compute_frame_signature(after_img, menu_bar_mask_fraction=0.045)
+        global_diff = frame_diff_ratio(sig_before, sig_after)
+        return global_diff >= self.verify_global_diff_threshold
+
     def _run_one_step(
         self,
         *,
@@ -321,6 +600,9 @@ class MantisEverydayRunner:
         has_static_image: bool = False,
         overlay_dir: Path | None,
         explicit_overlay_path: Path | None,
+        is_destructive: bool = False,
+        pregrounded: _GroundedTarget | None = None,
+        active_abort: threading.Event | None = None,
     ) -> StepExecutionLog:
         t0 = time.perf_counter()
         status = "dry_run" if dry_run else "ok"
@@ -369,7 +651,17 @@ class MantisEverydayRunner:
                 )
 
             if step.kind == "wait":
-                backend.wait(step.seconds)
+                if not dry_run and active_abort is not None and step.seconds > 0:
+                    if self._sleep_interruptible(step.seconds, active_abort):
+                        return StepExecutionLog(
+                            index=idx,
+                            kind=step.kind,
+                            status="aborted",
+                            duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                            detail="Esc instant-abort triggered during wait",
+                        )
+                else:
+                    backend.wait(step.seconds)
                 return StepExecutionLog(
                     index=idx,
                     kind=step.kind,
@@ -389,77 +681,189 @@ class MantisEverydayRunner:
 
             if step.kind in ("click", "fill_field"):
                 target = step.target or ""
-                prefer_input = bool(step.prefer_input or step.kind == "fill_field")
                 out_overlay = explicit_overlay_path or (
                     overlay_dir / f"step_{idx:02d}_{step.kind}.png" if overlay_dir else None
                 )
-
-                # Layer 1.5: Try live macOS Accessibility tree first (~40-60 ms, exact boxes)
-                # Skip live AX when running on an offline static screenshot (e.g. CLI --image / tests)
-                ax_match: AXMatchResult | None = None
                 is_static_dry_run = has_static_image or (
                     isinstance(backend, DryRunMacOSBackend) and backend.static_image is not None
                 )
-                if self.use_ax_grounding and not is_static_dry_run:
-                    ax_match = self.ax_resolver(target, prefer_input)
+
+                grounded = pregrounded or self._ground_target(
+                    step=step,
+                    backend=backend,
+                    window_only=window_only,
+                    is_static_dry_run=is_static_dry_run,
+                )
+                x_pt, y_pt = grounded.x_pt, grounded.y_pt
+                click_xy_norm = grounded.click_xy_norm
+                confidence = grounded.confidence
+                grounding_source = grounded.grounding_source
+                used_ctf = grounded.used_coarse_to_fine
+                capture_ms = grounded.capture_ms
+                ground_ms = grounded.ground_ms
+                click_inject_ms = 0.0
+                verify_ms = 0.0
+                retry_ms = 0.0
+                verified: bool | None = None
+                retried = False
+                retry_source: str | None = None
+                pred = grounded.pred
+                img = grounded.captured_image
+                region = grounded.captured_region
+
+                should_verify = (
+                    self.verify_clicks
+                    and not dry_run
+                    and not is_destructive
+                    and not is_static_dry_run
+                )
+                live_ax_state_fn = self.ax_state_fn or (
+                    get_focused_ax_signature if (should_verify and isinstance(backend, LiveMacOSBackend)) else None
+                )
+
+                before_img: Image.Image | None = None
+                before_region: ScreenRegion | None = None
+                before_app: str | None = None
+                before_ax_state: Any = None
+                if should_verify:
+                    t_vb0 = time.perf_counter()
+                    if img is not None and region is not None:
+                        before_img, before_region = img, region
+                    else:
+                        before_img, before_region = backend.capture(window_only=window_only)
+                    before_app = backend.get_frontmost_app()
+                    before_ax_state = live_ax_state_fn() if live_ax_state_fn is not None else None
+                    verify_ms += (time.perf_counter() - t_vb0) * 1000.0
+
+                if self._is_aborted(active_abort):
+                    return StepExecutionLog(
+                        index=idx,
+                        kind=step.kind,
+                        status="aborted",
+                        duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                        detail="Esc instant-abort triggered before click injection",
+                    )
+
+                t_clk0 = time.perf_counter()
+                backend.click_at(x_pt, y_pt, button=step.button, clicks=step.clicks)
+                click_inject_ms += (time.perf_counter() - t_clk0) * 1000.0
+                if self.on_click_callback is not None:
+                    try:
+                        self.on_click_callback(x_pt, y_pt, grounding_source)
+                    except Exception:
+                        pass
+
+                # Closed-loop post-click verification + 1 automatic fallback retry
+                if should_verify and before_img is not None and before_region is not None:
+                    if self._sleep_interruptible(self.verify_settle_s, active_abort):
+                        return StepExecutionLog(
+                            index=idx,
+                            kind=step.kind,
+                            status="aborted",
+                            duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                            detail="Esc instant-abort triggered during post-click verification",
+                            click_xy_pt=(x_pt, y_pt),
+                            grounding_source=grounding_source,
+                        )
+
+                    t_va0 = time.perf_counter()
+                    after_img, after_region = backend.capture(window_only=window_only)
+                    after_app = backend.get_frontmost_app()
+                    after_ax_state = live_ax_state_fn() if live_ax_state_fn is not None else None
+                    click_norm_for_verify = click_xy_norm or _screen_pt_to_norm(x_pt, y_pt, before_region)
+                    verified = self._did_ui_change(
+                        before_img=before_img,
+                        after_img=after_img,
+                        click_xy_norm=click_norm_for_verify,
+                        before_app=before_app,
+                        after_app=after_app,
+                        before_ax_state=before_ax_state,
+                        after_ax_state=after_ax_state,
+                    )
+                    verify_ms += (time.perf_counter() - t_va0) * 1000.0
+
+                    if not verified and self.pointer is not None and not self._is_aborted(active_abort):
+                        retry_mode: CoarseToFineConfig | CoarseToFineMode | None = None
+                        if grounding_source.startswith("ax"):
+                            retry_mode = step.coarse_to_fine
+                            retry_source = "fallback:mlx_visual"
+                        elif not used_ctf:
+                            retry_mode = "always"
+                            retry_source = "fallback:mlx_2stage_zoom"
+
+                        if retry_source is not None:
+                            t_ret0 = time.perf_counter()
+                            retried = True
+                            retry_pred = self.pointer.predict(
+                                after_img,
+                                target,
+                                coarse_to_fine=retry_mode,
+                            )
+                            rx_pt, ry_pt = norm_to_screen_pt(
+                                retry_pred.x_norm, retry_pred.y_norm, after_region
+                            )
+                            if not self._is_aborted(active_abort):
+                                t_rclk0 = time.perf_counter()
+                                backend.click_at(rx_pt, ry_pt, button=step.button, clicks=step.clicks)
+                                click_inject_ms += (time.perf_counter() - t_rclk0) * 1000.0
+                                x_pt, y_pt = rx_pt, ry_pt
+                                click_xy_norm = (retry_pred.x_norm, retry_pred.y_norm)
+                                confidence = retry_pred.window_prob
+                                used_ctf = retry_pred.used_coarse_to_fine
+                                pred = retry_pred
+                                img = after_img
+                                grounding_source = f"{grounding_source}->{retry_source}"
+                                if self.on_click_callback is not None:
+                                    try:
+                                        self.on_click_callback(x_pt, y_pt, grounding_source)
+                                    except Exception:
+                                        pass
+                                if not self._sleep_interruptible(self.verify_settle_s, active_abort):
+                                    after2_img, _ = backend.capture(window_only=window_only)
+                                    after2_app = backend.get_frontmost_app()
+                                    after2_ax = (
+                                        live_ax_state_fn() if live_ax_state_fn is not None else None
+                                    )
+                                    verified = self._did_ui_change(
+                                        before_img=after_img,
+                                        after_img=after2_img,
+                                        click_xy_norm=click_xy_norm,
+                                        before_app=after_app,
+                                        after_app=after2_app,
+                                        before_ax_state=after_ax_state,
+                                        after_ax_state=after2_ax,
+                                    )
+                            retry_ms = (time.perf_counter() - t_ret0) * 1000.0
 
                 overlay_str: str | None = None
-                if ax_match is not None:
-                    x_pt, y_pt = ax_match.x_pt, ax_match.y_pt
-                    click_xy_norm: tuple[float, float] | None = None
-                    confidence = ax_match.confidence
-                    grounding_source = f"ax:{ax_match.strategy}"
-                    used_ctf = False
-                    backend.click_at(x_pt, y_pt, button=step.button, clicks=step.clicks)
-                    if self.on_click_callback is not None:
-                        try:
-                            self.on_click_callback(x_pt, y_pt, grounding_source)
-                        except Exception:
-                            pass
-                else:
-                    # Layer 2: Fall back seamlessly to Mantis 6-bit MLX visual pointer (~245 ms)
-                    img, region = backend.capture(window_only=window_only)
-                    pred = self.pointer.predict(
-                        img,
-                        target,
-                        coarse_to_fine=step.coarse_to_fine,
+                if out_overlay is not None and img is not None and pred is not None:
+                    badge = (
+                        f"{target[:28]} | {pred.timings_ms.get('total_ms', 0.0):.0f}ms "
+                        f"| p={pred.window_prob:.2f}"
                     )
-                    x_pt, y_pt = norm_to_screen_pt(pred.x_norm, pred.y_norm, region)
-                    click_xy_norm = (pred.x_norm, pred.y_norm)
-                    confidence = pred.window_prob
-                    grounding_source = "mlx_visual"
-                    used_ctf = pred.used_coarse_to_fine
-                    backend.click_at(x_pt, y_pt, button=step.button, clicks=step.clicks)
-                    if self.on_click_callback is not None:
-                        try:
-                            self.on_click_callback(x_pt, y_pt, grounding_source)
-                        except Exception:
-                            pass
-
-                    if out_overlay is not None:
-                        badge = (
-                            f"{target[:28]} | {pred.timings_ms.get('total_ms', 0.0):.0f}ms "
-                            f"| p={pred.window_prob:.2f}"
-                        )
-                        save_click_overlay(
-                            img,
-                            pred.x_norm,
-                            pred.y_norm,
-                            out_overlay,
-                            label=badge,
-                            crop_box_px=pred.crop_box_px,
-                        )
-                        overlay_str = str(out_overlay)
+                    save_click_overlay(
+                        img,
+                        pred.x_norm,
+                        pred.y_norm,
+                        out_overlay,
+                        label=badge,
+                        crop_box_px=pred.crop_box_px,
+                    )
+                    overlay_str = str(out_overlay)
 
                 detail = f"click {target!r} [{grounding_source}] @ pt=({x_pt:.1f}, {y_pt:.1f})"
+                if retried:
+                    detail += f" (retried -> verified={verified})"
+
                 if step.kind == "fill_field":
                     value = self._resolve_fill_value(step)
                     if value is None:
+                        dur = round((time.perf_counter() - t0) * 1000.0, 2)
                         return StepExecutionLog(
                             index=idx,
                             kind=step.kind,
                             status="skipped",
-                            duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                            duration_ms=dur,
                             detail=f"No profile value for key={step.profile_key!r} / target={target!r}",
                             click_xy_norm=click_xy_norm,
                             click_xy_pt=(x_pt, y_pt),
@@ -467,16 +871,40 @@ class MantisEverydayRunner:
                             grounding_source=grounding_source,
                             overlay_path=overlay_str,
                             used_coarse_to_fine=used_ctf,
+                            timings_ms={
+                                "capture_ms": round(capture_ms, 2),
+                                "ground_ms": round(ground_ms, 2),
+                                "click_inject_ms": round(click_inject_ms, 2),
+                                "verify_ms": round(verify_ms, 2),
+                                "retry_ms": round(retry_ms, 2),
+                                "total_ms": dur,
+                            },
+                            verified=verified,
+                            retried=retried,
+                            retry_source=retry_source,
                         )
                     backend.press_hotkey(["cmd", "a"])
                     backend.type_text(value)
                     detail = f"fill_field {target!r} [{grounding_source}] -> {self.profile.mask_text(value)!r}"
 
+                dur = round((time.perf_counter() - t0) * 1000.0, 2)
+                step_timings: dict[str, float] = {
+                    "capture_ms": round(capture_ms, 2),
+                    "ground_ms": round(ground_ms, 2),
+                    "click_inject_ms": round(click_inject_ms, 2),
+                    "verify_ms": round(verify_ms, 2),
+                    "retry_ms": round(retry_ms, 2),
+                    "total_ms": dur,
+                }
+                if pred is not None and pred.timings_ms:
+                    for k in ("resize_ms", "fuzzy_diff_ms", "vision_ms", "llm_prefill_ms", "pointer_head_ms"):
+                        if k in pred.timings_ms:
+                            step_timings[k] = float(pred.timings_ms[k])
                 return StepExecutionLog(
                     index=idx,
                     kind=step.kind,
                     status=status,
-                    duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                    duration_ms=dur,
                     detail=detail,
                     click_xy_norm=click_xy_norm,
                     click_xy_pt=(x_pt, y_pt),
@@ -484,6 +912,10 @@ class MantisEverydayRunner:
                     grounding_source=grounding_source,
                     overlay_path=overlay_str,
                     used_coarse_to_fine=used_ctf,
+                    timings_ms=step_timings,
+                    verified=verified,
+                    retried=retried,
+                    retry_source=retry_source,
                 )
 
             return StepExecutionLog(

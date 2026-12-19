@@ -57,8 +57,16 @@ def _print_report(report: TaskExecutionReport, *, as_json: bool = False) -> None
             extras.append(f"pt=({step.click_xy_pt[0]:.0f},{step.click_xy_pt[1]:.0f})")
         if step.confidence is not None:
             extras.append(f"p={step.confidence:.2f}")
+        if step.timings_ms:
+            cap = step.timings_ms.get("capture_ms")
+            gnd = step.timings_ms.get("ground_ms")
+            clk = step.timings_ms.get("click_inject_ms")
+            if cap is not None and gnd is not None and clk is not None:
+                extras.append(f"cap={cap:.1f}/gnd={gnd:.1f}/clk={clk:.1f}ms")
         if step.used_coarse_to_fine:
             extras.append("zoom=2stage")
+        if step.retried:
+            extras.append(f"retried={step.retry_source}")
         if step.overlay_path:
             extras.append(f"overlay={step.overlay_path}")
         extra_str = f" ({', '.join(extras)})" if extras else ""

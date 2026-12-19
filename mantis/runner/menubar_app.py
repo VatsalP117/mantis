@@ -44,6 +44,74 @@ from mantis.runner.voice import DEFAULT_STT_MODEL, LocalMLXTranscriber, MicRecor
 TRACE_LOG_PATH = Path("/tmp/mantis_voice_trace.log")
 
 
+def compute_reticle_geometry(
+    x_pt: float,
+    y_pt: float,
+    *,
+    primary_screen_height: float,
+    ring_size: float = 48.0,
+    panel_width: float = 220.0,
+    panel_height: float = 84.0,
+) -> dict[str, float]:
+    """Convert Quartz top-left logical `(x_pt, y_pt)` to AppKit bottom-left panel origin.
+
+    Places the circular target ring centered directly on `(x_pt, y_pt)` with room for a
+    compact warning badge above the ring for destructive confirmation previews.
+    """
+    ring_origin_x = (panel_width - ring_size) / 2.0
+    ring_origin_y = (panel_height - ring_size) / 2.0
+    appkit_center_y = float(primary_screen_height) - float(y_pt)
+    panel_x = float(x_pt) - panel_width / 2.0
+    panel_y = appkit_center_y - panel_height / 2.0
+    return {
+        "panel_x": round(panel_x, 2),
+        "panel_y": round(panel_y, 2),
+        "panel_w": float(panel_width),
+        "panel_h": float(panel_height),
+        "ring_x": round(ring_origin_x, 2),
+        "ring_y": round(ring_origin_y, 2),
+        "ring_size": float(ring_size),
+    }
+
+
+def reticle_style_for_mode(
+    mode: str,
+    source: str = "mlx_visual",
+    target: str = "",
+) -> dict[str, Any]:
+    """Return RGBA styling and badge copy for normal strike vs destructive confirm reticles."""
+    if mode == "destructive":
+        label = f"⚠ Confirm: {target[:22]}" if target else "⚠ Confirm Action"
+        return {
+            "border_rgba": (0.96, 0.28, 0.25, 0.96),
+            "fill_rgba": (0.96, 0.28, 0.25, 0.22),
+            "crosshair_rgba": (0.98, 0.72, 0.22, 0.95),
+            "border_width": 3.5,
+            "badge_text": label,
+            "show_badge": True,
+            "auto_hide_s": None,
+        }
+    if source.startswith("ax"):
+        return {
+            "border_rgba": (0.06, 0.73, 0.51, 0.92),
+            "fill_rgba": (0.06, 0.73, 0.51, 0.16),
+            "crosshair_rgba": (0.06, 0.73, 0.51, 0.85),
+            "border_width": 3.0,
+            "badge_text": "",
+            "show_badge": False,
+            "auto_hide_s": 0.45,
+        }
+    return {
+        "border_rgba": (0.22, 0.74, 0.97, 0.95),
+        "fill_rgba": (0.22, 0.74, 0.97, 0.18),
+        "crosshair_rgba": (0.22, 0.74, 0.97, 0.88),
+        "border_width": 3.0,
+        "badge_text": "",
+        "show_badge": False,
+        "auto_hide_s": 0.45,
+    }
+
+
 def _trace(msg: str) -> None:
     try:
         ts = time.strftime("%H:%M:%S")
@@ -121,6 +189,7 @@ def run_menubar_app(
             self._confirm_event = threading.Event()
             self._confirm_result: bool = False
             self._pending_confirm: dict[str, Any] | None = None
+            self._abort_event = threading.Event()
 
             self._status_item = None
             self._status_menu_item = None
@@ -140,9 +209,12 @@ def run_menubar_app(
             self._text_field = None
             self._text_delegate = None
 
-            # Skydive-style translucent click-through target reticle pulse
+            # Skydive-style translucent click-through target reticle (strike pulse + destructive confirm)
             self._reticle_panel = None
             self._reticle_ring = None
+            self._reticle_h_line = None
+            self._reticle_v_line = None
+            self._reticle_badge = None
             self._reticle_hide_timer = None
 
             self._perm_timer = None
@@ -209,11 +281,25 @@ def run_menubar_app(
                 on_text_bar=lambda: self.performSelectorOnMainThread_withObject_waitUntilDone_(
                     "toggleTextPill:", None, False
                 ),
+                on_abort=self._on_global_esc_abort,
                 trigger_keycode=self.trigger_keycode,
             )
             tap.start()
             self.hotkey_tap = tap
             _trace(f"hotkey_tap started active={tap.active} error={tap.error}")
+
+        def _on_global_esc_abort(self) -> None:
+            if not self.busy:
+                return
+            self._abort_event.set()
+            _trace("global_esc_abort -> signaled abort_event")
+            self.performSelectorOnMainThread_withObject_waitUntilDone_(
+                "handleInstantAbort:", None, False
+            )
+
+        def handleInstantAbort_(self, _sender: Any) -> None:
+            self.hideReticle_(None)
+            self._show_pill("✗ Aborted (Esc)", dot_color="amber", show_bars=False, auto_hide_s=1.4)
 
         def handleSystemWake_(self, _notif: Any) -> None:
             _trace("system_wake -> restarting CGEventTap")
@@ -365,15 +451,20 @@ def run_menubar_app(
 
             pill.setContentView_(bg)
             self._voice_pill = pill
+            self._pill_dot = dot
+            self._pill_label = lbl
+            self._pill_bars = bars
 
         def _build_reticle_panel(self) -> None:
-            size = 44.0
+            panel_w, panel_h, ring_size = 220.0, 84.0, 48.0
+            ring_x = (panel_w - ring_size) / 2.0
+            ring_y = (panel_h - ring_size) / 2.0
             style = (
                 AppKit.NSWindowStyleMaskBorderless
                 | AppKit.NSWindowStyleMaskNonactivatingPanel
             )
             panel = AppKit.NSPanel.alloc().initWithContentRect_styleMask_backing_defer_(
-                Foundation.NSMakeRect(0, 0, size, size),
+                Foundation.NSMakeRect(0, 0, panel_w, panel_h),
                 style,
                 AppKit.NSBackingStoreBuffered,
                 False,
@@ -389,10 +480,18 @@ def run_menubar_app(
                 | AppKit.NSWindowCollectionBehaviorFullScreenAuxiliary
                 | AppKit.NSWindowCollectionBehaviorStationary
             )
-            ring = AppKit.NSView.alloc().initWithFrame_(Foundation.NSMakeRect(0, 0, size, size))
+
+            container = AppKit.NSView.alloc().initWithFrame_(
+                Foundation.NSMakeRect(0, 0, panel_w, panel_h)
+            )
+            container.setWantsLayer_(True)
+
+            ring = AppKit.NSView.alloc().initWithFrame_(
+                Foundation.NSMakeRect(ring_x, ring_y, ring_size, ring_size)
+            )
             ring.setWantsLayer_(True)
             layer = ring.layer()
-            layer.setCornerRadius_(size / 2.0)
+            layer.setCornerRadius_(ring_size / 2.0)
             layer.setBorderWidth_(3.0)
             layer.setBorderColor_(
                 AppKit.NSColor.colorWithRed_green_blue_alpha_(0.22, 0.74, 0.97, 0.92).CGColor()
@@ -400,52 +499,116 @@ def run_menubar_app(
             layer.setBackgroundColor_(
                 AppKit.NSColor.colorWithRed_green_blue_alpha_(0.22, 0.74, 0.97, 0.16).CGColor()
             )
-            panel.setContentView_(ring)
+            container.addSubview_(ring)
+
+            # Subtle crosshair lines inside the ring
+            h_line = AppKit.NSView.alloc().initWithFrame_(
+                Foundation.NSMakeRect(ring_x + 12.0, panel_h / 2.0 - 1.0, ring_size - 24.0, 2.0)
+            )
+            h_line.setWantsLayer_(True)
+            h_line.layer().setBackgroundColor_(
+                AppKit.NSColor.colorWithRed_green_blue_alpha_(0.22, 0.74, 0.97, 0.88).CGColor()
+            )
+            container.addSubview_(h_line)
+
+            v_line = AppKit.NSView.alloc().initWithFrame_(
+                Foundation.NSMakeRect(panel_w / 2.0 - 1.0, ring_y + 12.0, 2.0, ring_size - 24.0)
+            )
+            v_line.setWantsLayer_(True)
+            v_line.layer().setBackgroundColor_(
+                AppKit.NSColor.colorWithRed_green_blue_alpha_(0.22, 0.74, 0.97, 0.88).CGColor()
+            )
+            container.addSubview_(v_line)
+
+            # Translucent warning pill badge above the ring (shown only for destructive confirm)
+            badge = AppKit.NSTextField.labelWithString_("")
+            badge.setFrame_(Foundation.NSMakeRect(8.0, panel_h - 19.0, panel_w - 16.0, 18.0))
+            badge.setAlignment_(AppKit.NSTextAlignmentCenter)
+            badge.setFont_(AppKit.NSFont.systemFontOfSize_weight_(11.0, AppKit.NSFontWeightSemibold))
+            badge.setTextColor_(AppKit.NSColor.whiteColor())
+            badge.setWantsLayer_(True)
+            badge.layer().setCornerRadius_(9.0)
+            badge.layer().setBackgroundColor_(
+                AppKit.NSColor.colorWithRed_green_blue_alpha_(0.80, 0.14, 0.14, 0.92).CGColor()
+            )
+            badge.setHidden_(True)
+            container.addSubview_(badge)
+
+            panel.setContentView_(container)
             panel.orderOut_(None)
             self._reticle_panel = panel
             self._reticle_ring = ring
+            self._reticle_h_line = h_line
+            self._reticle_v_line = v_line
+            self._reticle_badge = badge
 
-        def flashClickReticle_(self, payload: dict[str, Any]) -> None:
+        def _render_reticle(self, payload: dict[str, Any], *, mode: str) -> None:
             if self._reticle_panel is None or self._reticle_ring is None:
                 return
             x_pt = float(payload.get("x_pt", 0.0))
             y_pt = float(payload.get("y_pt", 0.0))
             source = str(payload.get("source", "mlx_visual"))
+            target = str(payload.get("target", ""))
             screens = AppKit.NSScreen.screens()
             primary_h = float(screens[0].frame().size.height) if screens else 900.0
-            size = 44.0
-            appkit_x = x_pt - size / 2.0
-            appkit_y = (primary_h - y_pt) - size / 2.0
+            geom = compute_reticle_geometry(
+                x_pt,
+                y_pt,
+                primary_screen_height=primary_h,
+                ring_size=48.0,
+                panel_width=220.0,
+                panel_height=84.0,
+            )
+            st = reticle_style_for_mode(mode, source=source, target=target)
+            br, bg, bb, ba = st["border_rgba"]
+            fr, fg, fb, fa = st["fill_rgba"]
+            cr, cg, cb, ca = st["crosshair_rgba"]
 
             layer = self._reticle_ring.layer()
-            if source.startswith("ax:"):
-                # Emerald ring for Layer 1.5 AX clicks
-                border = AppKit.NSColor.colorWithRed_green_blue_alpha_(0.06, 0.73, 0.51, 0.92).CGColor()
-                fill = AppKit.NSColor.colorWithRed_green_blue_alpha_(0.06, 0.73, 0.51, 0.16).CGColor()
-            else:
-                # Sky-blue ring for Layer 2 Mantis MLX visual strikes
-                border = AppKit.NSColor.colorWithRed_green_blue_alpha_(0.22, 0.74, 0.97, 0.95).CGColor()
-                fill = AppKit.NSColor.colorWithRed_green_blue_alpha_(0.22, 0.74, 0.97, 0.18).CGColor()
-            layer.setBorderColor_(border)
-            layer.setBackgroundColor_(fill)
-            self._reticle_panel.setFrameOrigin_(Foundation.NSMakePoint(appkit_x, appkit_y))
+            layer.setBorderWidth_(float(st["border_width"]))
+            layer.setBorderColor_(
+                AppKit.NSColor.colorWithRed_green_blue_alpha_(br, bg, bb, ba).CGColor()
+            )
+            layer.setBackgroundColor_(
+                AppKit.NSColor.colorWithRed_green_blue_alpha_(fr, fg, fb, fa).CGColor()
+            )
+            cross_cg = AppKit.NSColor.colorWithRed_green_blue_alpha_(cr, cg, cb, ca).CGColor()
+            if self._reticle_h_line is not None:
+                self._reticle_h_line.layer().setBackgroundColor_(cross_cg)
+            if self._reticle_v_line is not None:
+                self._reticle_v_line.layer().setBackgroundColor_(cross_cg)
+            if self._reticle_badge is not None:
+                self._reticle_badge.setStringValue_(str(st["badge_text"]))
+                self._reticle_badge.setHidden_(not bool(st["show_badge"]))
+
+            self._reticle_panel.setFrameOrigin_(
+                Foundation.NSMakePoint(geom["panel_x"], geom["panel_y"])
+            )
             self._reticle_panel.orderFrontRegardless()
 
             if self._reticle_hide_timer is not None:
                 self._reticle_hide_timer.invalidate()
-            self._reticle_hide_timer = (
-                Foundation.NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
-                    0.45, self, "hideReticle:", None, False
+                self._reticle_hide_timer = None
+            auto_hide = st["auto_hide_s"]
+            if auto_hide is not None and auto_hide > 0:
+                self._reticle_hide_timer = (
+                    Foundation.NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
+                        float(auto_hide), self, "hideReticle:", None, False
+                    )
                 )
-            )
+
+        def flashClickReticle_(self, payload: dict[str, Any]) -> None:
+            self._render_reticle(payload, mode="strike")
+
+        def showDestructiveReticle_(self, payload: dict[str, Any]) -> None:
+            self._render_reticle(payload, mode="destructive")
 
         def hideReticle_(self, _timer: Any) -> None:
-            self._reticle_hide_timer = None
+            if self._reticle_hide_timer is not None:
+                self._reticle_hide_timer.invalidate()
+                self._reticle_hide_timer = None
             if self._reticle_panel is not None:
                 self._reticle_panel.orderOut_(None)
-            self._pill_dot = dot
-            self._pill_label = lbl
-            self._pill_bars = bars
 
         def _build_text_pill(self) -> None:
             width, height = 500.0, 50.0
@@ -614,11 +777,24 @@ def run_menubar_app(
                     pointer=pointer,
                     planner=RulePlanner(),
                     profile=profile,
+                    abort_event=self._abort_event,
                     on_click_callback=lambda x_pt, y_pt, src: (
                         self.performSelectorOnMainThread_withObject_waitUntilDone_(
                             "flashClickReticle:",
                             {"x_pt": x_pt, "y_pt": y_pt, "source": src},
                             False,
+                        )
+                    ),
+                    on_destructive_preview_callback=lambda x_pt, y_pt, tgt, src: (
+                        self.performSelectorOnMainThread_withObject_waitUntilDone_(
+                            "showDestructiveReticle:",
+                            {"x_pt": x_pt, "y_pt": y_pt, "target": tgt, "source": src},
+                            True,
+                        )
+                    ),
+                    on_destructive_preview_clear_callback=lambda: (
+                        self.performSelectorOnMainThread_withObject_waitUntilDone_(
+                            "hideReticle:", None, False
                         )
                     ),
                 )
@@ -801,6 +977,7 @@ def run_menubar_app(
         # ------------------------------------------------------------------
 
         def _execute_command_inner(self, cmd: str, *, stt_ms: float, t_all0: float) -> None:
+            self._abort_event.clear()
             if self.runner is None:
                 # Pointer still loading — allow instant OS-only commands (open app / hotkey) anyway!
                 from mantis.runner.executor import MantisEverydayRunner
@@ -814,7 +991,7 @@ def run_menubar_app(
                         False,
                     )
                     return
-                temp_runner = MantisEverydayRunner(pointer=None)  # type: ignore[arg-type]
+                temp_runner = MantisEverydayRunner(pointer=None, abort_event=self._abort_event)  # type: ignore[arg-type]
                 rep = temp_runner.execute_plan(
                     plan,
                     dry_run=not self.live_mode,
