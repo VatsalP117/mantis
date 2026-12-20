@@ -269,22 +269,40 @@ class MantisTrainer:
                 proj_dim=config.proj_dim,
                 dropout=config.head_dropout,
             )
+            if config.init_from:
+                init_path = Path(config.init_from)
+                if not (init_path / "pointer_head.safetensors").exists():
+                    raise FileNotFoundError(
+                        f"init_from checkpoint missing pointer_head.safetensors: {init_path}"
+                    )
+                if (init_path / "backbone").exists():
+                    self.model.backbone = Qwen3_5Model.from_pretrained(str(init_path / "backbone"))
+                self.model.load_pointer_head(init_path)
+                print(f"[mantis] Continuation init (tiny) from {init_path}", flush=True)
         else:
             # Keep trainable weights in fp32 when using fp16 GradScaler; bf16 loads natively in bf16
             load_dtype = torch.bfloat16 if self.amp_dtype == torch.bfloat16 else torch.float32
             backbone_source = config.model_id
             init_path = Path(config.init_from) if config.init_from else None
-            if init_path is not None and (init_path / "backbone").exists():
-                backbone_source = str(init_path / "backbone")
+            if init_path is not None:
+                if not (init_path / "pointer_head.safetensors").exists():
+                    raise FileNotFoundError(
+                        f"init_from checkpoint missing pointer_head.safetensors: {init_path}"
+                    )
+                if (init_path / "backbone").exists():
+                    backbone_source = str(init_path / "backbone")
             self.model = MantisPointerModel.from_pretrained_backbone(
                 backbone_source,
                 proj_dim=config.proj_dim,
                 dropout=config.head_dropout,
                 dtype=load_dtype,
             )
-            if init_path is not None and (init_path / "pointer_head.safetensors").exists():
+            if init_path is not None:
                 self.model.load_pointer_head(init_path)
-                print(f"[mantis] Initialized backbone + pointer_head from {init_path}", flush=True)
+                print(
+                    f"[mantis] Continuation init: loaded backbone ({backbone_source}) + pointer_head from {init_path}",
+                    flush=True,
+                )
 
         self.model.to(self.device)
 
@@ -332,6 +350,20 @@ class MantisTrainer:
     def _select_primary_score(self, reports: dict[str, BenchmarkEvalReport]) -> float:
         if not reports:
             return -1.0
+        if self.config.primary_eval_name == "v3_composite":
+            ev = reports.get("everyday_macos_100")
+            ss1 = reports.get("screenspot_v2")
+            ss2 = reports.get("screenspot_v2_native_2stage")
+            weighted: list[tuple[float, float]] = []
+            if ev is not None:
+                weighted.append((0.30, ev.overall_accuracy))
+            if ss1 is not None:
+                weighted.append((0.30, ss1.overall_accuracy))
+            if ss2 is not None:
+                weighted.append((0.40, ss2.overall_accuracy))
+            if weighted:
+                total_w = sum(w for w, _ in weighted)
+                return sum(w * v for w, v in weighted) / total_w
         if self.config.primary_eval_name == "composite":
             ev = reports.get("everyday_macos_100")
             ss = reports.get("screenspot_v2")
@@ -386,11 +418,13 @@ class MantisTrainer:
                 )
             reports[bench_key] = rep
             micro = rep.by_tag.get("micro_target")
+            icon = rep.by_element_type.get("icon")
             micro_str = f" | micro_acc={micro.accuracy * 100:.1f}%" if micro else ""
+            icon_str = f" | icon_acc={icon.accuracy * 100:.1f}%" if icon else ""
             print(
                 f"[eval:{tag} step={global_step}] {bench_key}: "
                 f"in_box_acc={rep.overall_accuracy * 100:.1f}% | "
-                f"mean_l2={rep.mean_l2_px:.1f}px{micro_str}",
+                f"mean_l2={rep.mean_l2_px:.1f}px{icon_str}{micro_str}",
                 flush=True,
             )
             self._append_metric(
@@ -401,6 +435,7 @@ class MantisTrainer:
                     "benchmark": bench_key,
                     "overall_accuracy": rep.overall_accuracy,
                     "mean_l2_px": rep.mean_l2_px,
+                    "icon_accuracy": icon.accuracy if icon else None,
                     "micro_target_accuracy": micro.accuracy if micro else None,
                     "latency_p50_ms": rep.latency_p50_ms,
                 }
@@ -445,7 +480,9 @@ class MantisTrainer:
         warmup_steps = max(1, int(steps * self.config.warmup_ratio)) if steps >= 5 else 0
         scheduler = torch.optim.lr_scheduler.LambdaLR(
             optimizer,
-            lr_lambda=lambda s: _cosine_lr_lambda(s, steps, warmup_steps),
+            lr_lambda=lambda s: _cosine_lr_lambda(
+                s, steps, warmup_steps, min_ratio=self.config.min_lr_ratio
+            ),
         )
         use_fp16_scaler = self.device.type == "cuda" and self.amp_dtype == torch.float16
         scaler = torch.amp.GradScaler("cuda", enabled=use_fp16_scaler)
@@ -582,7 +619,15 @@ class MantisTrainer:
                 and self.config.eval_every_steps > 0
                 and global_step % self.config.eval_every_steps == 0
             ):
-                reps = self.evaluate_all(eval_splits, tag=stage_name, global_step=global_step)
+                reps = self.evaluate_all(
+                    eval_splits,
+                    tag=stage_name,
+                    global_step=global_step,
+                    include_native_2stage=(
+                        self.config.eval_native_2stage_periodic
+                        and stage_name != "stage_a_warmup"
+                    ),
+                )
                 score = self._select_primary_score(reps)
                 if score >= best_acc:
                     best_acc = score
@@ -632,9 +677,18 @@ class MantisTrainer:
             flush=True,
         )
 
-        # 0. Pre-training zero-shot baseline eval (random pointer head)
+        # 0. Pre-training baseline eval (includes 2-stage native when warm-starting from a converged checkpoint)
         baseline_reports = (
-            self.evaluate_all(eval_splits, tag="baseline", global_step=0) if eval_splits else {}
+            self.evaluate_all(
+                eval_splits,
+                tag="baseline",
+                global_step=0,
+                include_native_2stage=bool(
+                    self.config.init_from and self.config.eval_native_2stage_periodic
+                ),
+            )
+            if eval_splits
+            else {}
         )
         best_acc = -1.0
         best_dir: Path | None = None

@@ -44,7 +44,8 @@ def main(argv: list[str] | None = None) -> int:
         default="tiny_smoke",
         help=(
             "Named preset: tiny_smoke, colab_pilot, colab_sft_640, colab_sft_640_rlvr, "
-            "colab_ablation_onehot, colab_ablation_box_gaussian, colab_ablation_768."
+            "colab_ablation_onehot, colab_ablation_box_gaussian, colab_ablation_768, "
+            "colab_v2_scaled, colab_v3_pilot, colab_v3_continue."
         ),
     )
     parser.add_argument("--run-name", default=None)
@@ -53,7 +54,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--eval-dir", type=Path, default=None)
     parser.add_argument("--output-dir", type=Path, default=None)
     parser.add_argument("--model-id", default=None)
-    parser.add_argument("--init-from", default=None, help="Optional checkpoint dir to initialize backbone + pointer head.")
+    parser.add_argument(
+        "--init-from",
+        "--init-from-checkpoint",
+        dest="init_from",
+        default=None,
+        help="Optional checkpoint dir to initialize backbone + pointer head (clean continuation mode).",
+    )
     parser.add_argument("--finetune-mode", choices=["auto", "full", "lora", "head_only"], default=None)
     parser.add_argument("--precision", choices=["auto", "bf16", "fp16", "fp32"], default=None)
     parser.add_argument("--target-mode", choices=["gaussian", "box_gaussian", "onehot"], default=None)
@@ -66,8 +73,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--effective-batch-size", type=int, default=None)
     parser.add_argument("--micro-batch-size", type=int, default=None)
     parser.add_argument("--eval-every-steps", type=int, default=None)
+    parser.add_argument("--eval-native-2stage-periodic", action="store_true")
     parser.add_argument("--primary-eval", dest="primary_eval_name", default=None)
     parser.add_argument("--zoom-crop-prob", type=float, default=None)
+    parser.add_argument("--warmup-ratio", type=float, default=None)
     parser.add_argument("--head-lr", type=float, default=None)
     parser.add_argument("--llm-lr", type=float, default=None)
     parser.add_argument("--vision-lr", type=float, default=None)
@@ -123,6 +132,7 @@ def main(argv: list[str] | None = None) -> int:
         "eval_every_steps",
         "primary_eval_name",
         "zoom_crop_prob",
+        "warmup_ratio",
         "head_lr",
         "llm_lr",
         "vision_lr",
@@ -137,6 +147,8 @@ def main(argv: list[str] | None = None) -> int:
         cfg.gradient_checkpointing = False
     if args.no_save_backbone:
         cfg.save_backbone = False
+    if args.eval_native_2stage_periodic:
+        cfg.eval_native_2stage_periodic = True
 
     trainer = MantisTrainer(cfg)
     summary = trainer.fit()

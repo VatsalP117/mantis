@@ -141,6 +141,7 @@ class TrainConfig:
     max_grad_norm: float = 1.0
     weight_decay: float = 0.01
     warmup_ratio: float = 0.08
+    min_lr_ratio: float = 0.05
 
     # Differential learning rates
     stage_a_head_lr: float = 1e-3
@@ -185,6 +186,7 @@ class TrainConfig:
     primary_eval_name: str = "everyday_macos_100"
     zoom_crop_prob: float = 0.0
     eval_2stage_crop_size: int = 384
+    eval_native_2stage_periodic: bool = False
     eval_every_steps: int = 200
     eval_batch_size: int = 8
     log_every_steps: int = 20
@@ -339,6 +341,50 @@ def build_preset_config(preset: str, **overrides: object) -> TrainConfig:
             eval_batch_size=16,
             log_every_steps=25,
             save_every_steps=1200,
+            num_workers=4,
+            rlvr_steps=0,
+        ),
+        # Phase 8: ~1-2 CU L4 continuation pilot from mantis_v2_final/best (no Stage-A reset)
+        "colab_v3_pilot": TrainConfig(
+            preset="colab_v3_pilot",
+            run_name="mantis_v3_pilot",
+            sigma_patches=0.5,
+            stage_a_steps=0,
+            stage_b_steps=400,
+            effective_batch_size=64,
+            warmup_ratio=0.15,
+            min_lr_ratio=0.05,
+            head_lr=5e-5,
+            llm_lr=2e-5,
+            vision_lr=1e-5,
+            primary_eval_name="v3_composite",
+            eval_native_2stage_periodic=True,
+            eval_every_steps=200,
+            eval_batch_size=16,
+            log_every_steps=20,
+            save_every_steps=400,
+            num_workers=4,
+            rlvr_steps=0,
+        ),
+        # Phase 8: Full Mantis v3 continuation from mantis_v2_final/best (~20-28 CUs on L4)
+        "colab_v3_continue": TrainConfig(
+            preset="colab_v3_continue",
+            run_name="mantis_v3_continue",
+            sigma_patches=0.5,
+            stage_a_steps=0,
+            stage_b_steps=3600,
+            effective_batch_size=64,
+            warmup_ratio=0.03,
+            min_lr_ratio=0.05,
+            head_lr=5e-5,
+            llm_lr=2e-5,
+            vision_lr=1e-5,
+            primary_eval_name="v3_composite",
+            eval_native_2stage_periodic=True,
+            eval_every_steps=450,
+            eval_batch_size=16,
+            log_every_steps=25,
+            save_every_steps=900,
             num_workers=4,
             rlvr_steps=0,
         ),
