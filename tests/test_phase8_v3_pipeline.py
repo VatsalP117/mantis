@@ -434,3 +434,45 @@ def test_v3_presets_and_composite_score() -> None:
         }
     )
     assert score == pytest.approx(0.30 * 0.90 + 0.30 * 0.70 + 0.40 * 0.85)
+
+
+def test_default_bundle_prefers_v3_and_colab_v3_flags(tmp_path: Path, monkeypatch) -> None:
+    import mantis.runner.cli as cli_mod
+    from scripts.colab_poll_and_train import parse_args
+
+    v3_6 = tmp_path / "v3_6bit"
+    v3_4 = tmp_path / "v3_4bit"
+    v2_6 = tmp_path / "v2_6bit"
+    v2_4 = tmp_path / "v2_4bit"
+    v1_6 = tmp_path / "v1_6bit"
+    v1_4 = tmp_path / "v1_4bit"
+    monkeypatch.setattr(cli_mod, "DEFAULT_V3_BUNDLE_DIR", v3_6)
+    monkeypatch.setattr(cli_mod, "FALLBACK_V3_BUNDLE_DIR", v3_4)
+    monkeypatch.setattr(cli_mod, "DEFAULT_V2_BUNDLE_DIR", v2_6)
+    monkeypatch.setattr(cli_mod, "FALLBACK_V2_BUNDLE_DIR", v2_4)
+    monkeypatch.setattr(cli_mod, "DEFAULT_BUNDLE_DIR", v1_6)
+    monkeypatch.setattr(cli_mod, "FALLBACK_BUNDLE_DIR", v1_4)
+
+    v2_6.mkdir()
+    assert cli_mod._resolve_default_bundle() == v2_6
+    v3_4.mkdir()
+    assert cli_mod._resolve_default_bundle() == v3_4
+    v3_6.mkdir()
+    assert cli_mod._resolve_default_bundle() == v3_6
+
+    ns = parse_args(
+        [
+            "--upload-checkpoint",
+            "artifacts/phase6b/mantis_v2_final/best",
+            "--remote-data-dir",
+            "/content/mantis/data/phase8_v3",
+            "--run-mining",
+            "--mine-args",
+            "--batch-size 32",
+        ]
+    )
+    assert ns.upload_checkpoint == Path("artifacts/phase6b/mantis_v2_final/best")
+    assert ns.remote_data_dir == "/content/mantis/data/phase8_v3"
+    assert ns.run_mining is True
+    assert ns.mine_args == "--batch-size 32"
+

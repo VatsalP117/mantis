@@ -4,7 +4,7 @@
 - **Starting Checkpoint (Zero Wasted Work):** `artifacts/phase6b/mantis_v2_final/best` (`Qwen/Qwen3.5-0.8B` full `bf16` backbone + `CrossAttentionPointerHead` `2.5 MB`)
 - **Architecture / Runtime Budget (Unchanged):** `0.85B` params · `6-bit` MLX (`g=64`) · **`~243 ms` fresh / `~13 ms` static repeat** · **`1.31 GB` peak MLX** (`<1.5 GB`)
 - **Estimated Colab Compute Budget:** **`~25–35 CUs`** on NVIDIA L4 (`~130.24 CUs` available as of end of Phase 6B; Colab units roll over month-to-month and expire 90 days from grant date, drawn FIFO)
-- **Status:** **PLANNED — Ready to execute when resumed**
+- **Status:** **COMPLETE — Verified on M4 Air MLX; see [phase8_mantis_v3_report.md](phase8_mantis_v3_report.md)**
 
 ---
 
@@ -77,9 +77,9 @@ In Phase 6B, Stage-2 native `384×384` zoom crops jumped ScreenSpot-v2 from `63.
 
 ## 4. Execution Checklist (When Resuming Phase 8)
 
-- [ ] **Step 1 (Local, 0 CUs):** Audit accessible HF icon/desktop datasets (`OS-Atlas` linux/web/windows, `UGround`, `ShowUI-web`, `Aria-UI`), add clean streaming adapters + firewall coverage + unit tests in `tests/`.
-- [ ] **Step 2 (Local, 0 CUs):** Add `--init-from-checkpoint` clean continuation mode (no Stage-A reset) + hard-example mining script (`scripts/phase8_mine_hard_examples.py`) + multi-scale jittered zoom crop config.
-- [ ] **Step 3 (Colab L4, ~2–3 CUs):** Build leakage-firewalled v3 corpus + run `v2` hard-example mining + run `400`-step pilot sanity check. Confirm lift before full run.
-- [ ] **Step 4 (Colab L4, ~22–30 CUs):** Run full `mantis_v3` continuation from `mantis_v2_final/best` via hardened `scripts/colab_poll_and_train.py`, download best checkpoint with SHA-256 verification.
-- [ ] **Step 5 (Local M4 Air, 0 CUs):** Export to `artifacts/phase8/mantis-v3-qwen3.5-0.8b-6bit` (and `4bit`), run full isolated subprocess benchmarks (`Everyday 100`, `ScreenSpot-v2` 1-stage & 2-stage native, Phase 7 Skydive harness latency/parity).
-- [ ] **Step 6 (Local, 0 CUs):** Update default bundle resolver in `mantis/runner/cli.py` (if `v3` strictly beats `v2`), write `notes/phase8_mantis_v3_report.md`, and open PR for review.
+- [x] **Step 1 (Local, 0 CUs):** Audit accessible HF icon/desktop datasets (`OS-Atlas` linux/web/windows, `UGround`, `ShowUI-web`, `Aria-UI`), add clean streaming adapters + firewall coverage + unit tests in `tests/`.
+- [x] **Step 2 (Local, 0 CUs):** Add `--init-from-checkpoint` clean continuation mode (no Stage-A reset) + hard-example mining script (`scripts/phase8_mine_hard_examples.py`) + multi-scale jittered zoom crop config.
+- [x] **Step 3 (Colab L4, pilot gate):** Build leakage-firewalled v3 corpus + run `v2` hard-example mining + run `400`-step pilot sanity check. Caught & removed corrupted `aria_ui_desktop` AT-SPI split (`9.5%` v2 hit rate) and re-verified clean pilot lift (`+4.8 pp` icons, `+8.3 pp` micro at step 200).
+- [x] **Step 4 (Colab L4, `15.92 CUs`):** Run full `mantis_v3_final` `3,000`-step continuation from `mantis_v2_final/best` via hardened `scripts/colab_poll_and_train.py`, download best checkpoint with SHA-256 verification.
+- [x] **Step 5 (Local M4 Air, 0 CUs):** Export to `artifacts/phase8/mantis-v3-qwen3.5-0.8b-6bit` (and `4bit`), run full isolated subprocess benchmarks (`Everyday 100`, `ScreenSpot-v2` 1-stage & 2-stage native, `768×480` frontier check, Phase 7 Skydive harness latency/parity).
+- [x] **Step 6 (Local, 0 CUs):** Update default bundle resolver in `mantis/runner/cli.py`, write `notes/phase8_mantis_v3_report.md`, and open PR for review.

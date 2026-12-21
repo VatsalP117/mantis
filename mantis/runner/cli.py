@@ -23,6 +23,8 @@ from mantis.runner.macos_os import check_macos_permissions, request_macos_permis
 from mantis.runner.planner import ActionStep, MLXLocalPlanner, RulePlanner
 from mantis.runner.profile import DEFAULT_PROFILE_PATH, UserProfile
 
+DEFAULT_V3_BUNDLE_DIR = Path("artifacts/phase8/mantis-v3-qwen3.5-0.8b-6bit")
+FALLBACK_V3_BUNDLE_DIR = Path("artifacts/phase8/mantis-v3-qwen3.5-0.8b-4bit")
 DEFAULT_V2_BUNDLE_DIR = Path("artifacts/phase6b/mantis-v2-qwen3.5-0.8b-6bit")
 FALLBACK_V2_BUNDLE_DIR = Path("artifacts/phase6b/mantis-v2-qwen3.5-0.8b-4bit")
 DEFAULT_BUNDLE_DIR = Path("artifacts/phase5/mantis-qwen3.5-0.8b-6bit")
@@ -75,6 +77,8 @@ def _print_report(report: TaskExecutionReport, *, as_json: bool = False) -> None
 
 def _resolve_default_bundle() -> Path:
     for candidate in (
+        DEFAULT_V3_BUNDLE_DIR,
+        FALLBACK_V3_BUNDLE_DIR,
         DEFAULT_V2_BUNDLE_DIR,
         FALLBACK_V2_BUNDLE_DIR,
         DEFAULT_BUNDLE_DIR,
@@ -82,7 +86,7 @@ def _resolve_default_bundle() -> Path:
     ):
         if candidate.is_dir():
             return candidate
-    return DEFAULT_V2_BUNDLE_DIR
+    return DEFAULT_V3_BUNDLE_DIR
 
 
 def _build_runner(args: argparse.Namespace) -> tuple[MantisMLXPointer, MantisEverydayRunner]:

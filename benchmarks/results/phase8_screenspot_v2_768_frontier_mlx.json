@@ -1,0 +1,252 @@
+{
+  "stage1_768x480": {
+    "benchmark_name": "screenspot_v2_native_768_1stage",
+    "total_samples": 400,
+    "overall_accuracy": 0.745,
+    "mean_l2_px": 96.79,
+    "latency_p50_ms": 336.71,
+    "latency_p95_ms": 409.94,
+    "by_element_type": {
+      "icon": {
+        "count": 165,
+        "hits": 101,
+        "accuracy": 0.6121,
+        "mean_l2_px": 132.9
+      },
+      "text": {
+        "count": 235,
+        "hits": 197,
+        "accuracy": 0.8383,
+        "mean_l2_px": 71.44
+      }
+    },
+    "by_app_or_domain": {
+      "desktop_macos": {
+        "count": 41,
+        "hits": 32,
+        "accuracy": 0.7805,
+        "mean_l2_px": 52.11
+      },
+      "desktop_windows": {
+        "count": 159,
+        "hits": 127,
+        "accuracy": 0.7987,
+        "mean_l2_px": 41.7
+      },
+      "web_forum": {
+        "count": 67,
+        "hits": 43,
+        "accuracy": 0.6418,
+        "mean_l2_px": 174.21
+      },
+      "web_gitlab": {
+        "count": 73,
+        "hits": 52,
+        "accuracy": 0.7123,
+        "mean_l2_px": 171.81
+      },
+      "web_shop": {
+        "count": 60,
+        "hits": 44,
+        "accuracy": 0.7333,
+        "mean_l2_px": 95.61
+      }
+    },
+    "by_tag": {
+      "desktop": {
+        "count": 200,
+        "hits": 159,
+        "accuracy": 0.795,
+        "mean_l2_px": 43.83
+      },
+      "forum": {
+        "count": 67,
+        "hits": 43,
+        "accuracy": 0.6418,
+        "mean_l2_px": 174.21
+      },
+      "gitlab": {
+        "count": 73,
+        "hits": 52,
+        "accuracy": 0.7123,
+        "mean_l2_px": 171.81
+      },
+      "icon": {
+        "count": 165,
+        "hits": 101,
+        "accuracy": 0.6121,
+        "mean_l2_px": 132.9
+      },
+      "icon_only": {
+        "count": 165,
+        "hits": 101,
+        "accuracy": 0.6121,
+        "mean_l2_px": 132.9
+      },
+      "macos": {
+        "count": 41,
+        "hits": 32,
+        "accuracy": 0.7805,
+        "mean_l2_px": 52.11
+      },
+      "micro_target": {
+        "count": 48,
+        "hits": 21,
+        "accuracy": 0.4375,
+        "mean_l2_px": 150.87
+      },
+      "shop": {
+        "count": 60,
+        "hits": 44,
+        "accuracy": 0.7333,
+        "mean_l2_px": 95.61
+      },
+      "text": {
+        "count": 235,
+        "hits": 197,
+        "accuracy": 0.8383,
+        "mean_l2_px": 71.44
+      },
+      "web": {
+        "count": 200,
+        "hits": 139,
+        "accuracy": 0.695,
+        "mean_l2_px": 149.75
+      },
+      "windows": {
+        "count": 159,
+        "hits": 127,
+        "accuracy": 0.7987,
+        "mean_l2_px": 41.7
+      }
+    }
+  },
+  "stage2_768x480_plus_384": {
+    "benchmark_name": "screenspot_v2_native_768_2stage",
+    "total_samples": 400,
+    "overall_accuracy": 0.81,
+    "mean_l2_px": 93.29,
+    "latency_p50_ms": 578.07,
+    "latency_p95_ms": 1097.14,
+    "by_element_type": {
+      "icon": {
+        "count": 165,
+        "hits": 114,
+        "accuracy": 0.6909,
+        "mean_l2_px": 124.25
+      },
+      "text": {
+        "count": 235,
+        "hits": 210,
+        "accuracy": 0.8936,
+        "mean_l2_px": 71.56
+      }
+    },
+    "by_app_or_domain": {
+      "desktop_macos": {
+        "count": 41,
+        "hits": 36,
+        "accuracy": 0.878,
+        "mean_l2_px": 53.7
+      },
+      "desktop_windows": {
+        "count": 159,
+        "hits": 133,
+        "accuracy": 0.8365,
+        "mean_l2_px": 44.02
+      },
+      "web_forum": {
+        "count": 67,
+        "hits": 48,
+        "accuracy": 0.7164,
+        "mean_l2_px": 160.32
+      },
+      "web_gitlab": {
+        "count": 73,
+        "hits": 56,
+        "accuracy": 0.7671,
+        "mean_l2_px": 165.45
+      },
+      "web_shop": {
+        "count": 60,
+        "hits": 51,
+        "accuracy": 0.85,
+        "mean_l2_px": 88.28
+      }
+    },
+    "by_tag": {
+      "desktop": {
+        "count": 200,
+        "hits": 169,
+        "accuracy": 0.845,
+        "mean_l2_px": 46.01
+      },
+      "forum": {
+        "count": 67,
+        "hits": 48,
+        "accuracy": 0.7164,
+        "mean_l2_px": 160.32
+      },
+      "gitlab": {
+        "count": 73,
+        "hits": 56,
+        "accuracy": 0.7671,
+        "mean_l2_px": 165.45
+      },
+      "icon": {
+        "count": 165,
+        "hits": 114,
+        "accuracy": 0.6909,
+        "mean_l2_px": 124.25
+      },
+      "icon_only": {
+        "count": 165,
+        "hits": 114,
+        "accuracy": 0.6909,
+        "mean_l2_px": 124.25
+      },
+      "macos": {
+        "count": 41,
+        "hits": 36,
+        "accuracy": 0.878,
+        "mean_l2_px": 53.7
+      },
+      "micro_target": {
+        "count": 48,
+        "hits": 36,
+        "accuracy": 0.75,
+        "mean_l2_px": 114.25
+      },
+      "shop": {
+        "count": 60,
+        "hits": 51,
+        "accuracy": 0.85,
+        "mean_l2_px": 88.28
+      },
+      "text": {
+        "count": 235,
+        "hits": 210,
+        "accuracy": 0.8936,
+        "mean_l2_px": 71.56
+      },
+      "web": {
+        "count": 200,
+        "hits": 155,
+        "accuracy": 0.775,
+        "mean_l2_px": 140.58
+      },
+      "windows": {
+        "count": 159,
+        "hits": 133,
+        "accuracy": 0.8365,
+        "mean_l2_px": 44.02
+      }
+    }
+  },
+  "memory": {
+    "weights_active_gb": 0.816,
+    "active_mlx_gb": 0.87,
+    "peak_mlx_gb": 1.564,
+    "rss_gb": 0.571
+  }
+}

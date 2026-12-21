@@ -1,0 +1,248 @@
+{
+  "results": [
+    {
+      "label": "v3_mlx_6bit_g64",
+      "bundle_dir": "artifacts/phase8/mantis-v3-qwen3.5-0.8b-6bit",
+      "manifest": {
+        "format": "mantis_mlx_v1",
+        "source_checkpoint_dir": "artifacts/phase8/mantis_v3_final/best",
+        "source_run_name": "mantis_v3_final",
+        "source_model_id": "Qwen/Qwen3.5-0.8B",
+        "quantized": true,
+        "q_bits": 6,
+        "q_group_size": 64,
+        "q_mode": "affine",
+        "dtype": "bfloat16",
+        "pointer_head_dtype": "float32",
+        "operating_resolution": {
+          "max_width": 640,
+          "max_height": 400
+        },
+        "local_window_radius": 1,
+        "prompt_prefix": "Locate the UI element for this instruction: ",
+        "processor_files": [
+          "tokenizer.json",
+          "tokenizer_config.json",
+          "preprocessor_config.json",
+          "chat_template.jinja"
+        ],
+        "backbone_tensor_count": 847,
+        "pointer_head_tensor_count": 12,
+        "pointer_head_sha256": "e833ff62233b39cd3c6135a00c00af2df66b64deadc368f612ec6faa972fe0bc",
+        "disk_mb": {
+          "backbone": 775.53,
+          "pointer_head": 2.52,
+          "total": 790.36
+        },
+        "weights_active_gb": 0.813
+      },
+      "load_time_s": 0.517,
+      "weights_active_gb": 0.816,
+      "rss_after_load_gb": 2.324,
+      "eval_wall_s": 127.54,
+      "eval_memory": {
+        "weights_active_gb": 0.816,
+        "active_mlx_gb": 0.863,
+        "peak_mlx_gb": 1.355,
+        "rss_gb": 1.457
+      },
+      "latency_1stage_640": {
+        "image_size": "960x544",
+        "visual_grid": "20x11",
+        "num_visual_tokens": 220,
+        "used_coarse_to_fine": false,
+        "vision_cache_hit": true,
+        "runs": 10,
+        "p50_ms": {
+          "resize_ms": 3.35,
+          "preprocess_ms": 0.25,
+          "vision_ms": 0.0,
+          "llm_prefill_ms": 11.91,
+          "pointer_head_ms": 0.99,
+          "stage1_total_ms": 16.88,
+          "stage2_total_ms": 0.0,
+          "total_ms": 16.88
+        },
+        "p95_total_ms": 21.36,
+        "memory": {
+          "weights_active_gb": 0.816,
+          "active_mlx_gb": 0.839,
+          "peak_mlx_gb": 1.267,
+          "rss_gb": 2.363
+        }
+      },
+      "latency_1stage_cached_640": {
+        "image_size": "960x544",
+        "visual_grid": "20x11",
+        "num_visual_tokens": 220,
+        "used_coarse_to_fine": false,
+        "vision_cache_hit": true,
+        "runs": 10,
+        "p50_ms": {
+          "resize_ms": 3.25,
+          "preprocess_ms": 0.23,
+          "vision_ms": 0.0,
+          "llm_prefill_ms": 11.95,
+          "pointer_head_ms": 1.02,
+          "stage1_total_ms": 16.73,
+          "stage2_total_ms": 0.0,
+          "total_ms": 16.74
+        },
+        "p95_total_ms": 18.67,
+        "memory": {
+          "weights_active_gb": 0.816,
+          "active_mlx_gb": 0.84,
+          "peak_mlx_gb": 1.267,
+          "rss_gb": 2.369
+        }
+      },
+      "latency_2stage_1440": {
+        "image_size": "1440x900",
+        "visual_grid": "12x11",
+        "num_visual_tokens": 132,
+        "used_coarse_to_fine": true,
+        "vision_cache_hit": true,
+        "runs": 5,
+        "p50_ms": {
+          "resize_ms": 4.6,
+          "preprocess_ms": 0.23,
+          "vision_ms": 0.0,
+          "llm_prefill_ms": 11.65,
+          "pointer_head_ms": 0.98,
+          "stage1_total_ms": 17.67,
+          "stage2_total_ms": 139.42,
+          "total_ms": 157.03
+        },
+        "p95_total_ms": 182.41,
+        "memory": {
+          "weights_active_gb": 0.816,
+          "active_mlx_gb": 0.839,
+          "peak_mlx_gb": 1.306,
+          "rss_gb": 2.411
+        }
+      },
+      "eval_report": {
+        "benchmark_name": "screenspot_v2_native_v3_mlx_6bit_g64",
+        "total_samples": 400,
+        "overall_accuracy": 0.795,
+        "mean_l2_px": 109.52,
+        "latency_p50_ms": 382.09,
+        "latency_p95_ms": 441.72,
+        "by_element_type": {
+          "icon": {
+            "count": 165,
+            "hits": 113,
+            "accuracy": 0.6848,
+            "mean_l2_px": 143.17
+          },
+          "text": {
+            "count": 235,
+            "hits": 205,
+            "accuracy": 0.8723,
+            "mean_l2_px": 85.9
+          }
+        },
+        "by_app_or_domain": {
+          "desktop_macos": {
+            "count": 41,
+            "hits": 35,
+            "accuracy": 0.8537,
+            "mean_l2_px": 67.18
+          },
+          "desktop_windows": {
+            "count": 159,
+            "hits": 129,
+            "accuracy": 0.8113,
+            "mean_l2_px": 61.71
+          },
+          "web_forum": {
+            "count": 67,
+            "hits": 45,
+            "accuracy": 0.6716,
+            "mean_l2_px": 194.21
+          },
+          "web_gitlab": {
+            "count": 73,
+            "hits": 58,
+            "accuracy": 0.7945,
+            "mean_l2_px": 163.3
+          },
+          "web_shop": {
+            "count": 60,
+            "hits": 51,
+            "accuracy": 0.85,
+            "mean_l2_px": 105.17
+          }
+        },
+        "by_tag": {
+          "desktop": {
+            "count": 200,
+            "hits": 164,
+            "accuracy": 0.82,
+            "mean_l2_px": 62.83
+          },
+          "forum": {
+            "count": 67,
+            "hits": 45,
+            "accuracy": 0.6716,
+            "mean_l2_px": 194.21
+          },
+          "gitlab": {
+            "count": 73,
+            "hits": 58,
+            "accuracy": 0.7945,
+            "mean_l2_px": 163.3
+          },
+          "icon": {
+            "count": 165,
+            "hits": 113,
+            "accuracy": 0.6848,
+            "mean_l2_px": 143.17
+          },
+          "icon_only": {
+            "count": 165,
+            "hits": 113,
+            "accuracy": 0.6848,
+            "mean_l2_px": 143.17
+          },
+          "macos": {
+            "count": 41,
+            "hits": 35,
+            "accuracy": 0.8537,
+            "mean_l2_px": 67.18
+          },
+          "micro_target": {
+            "count": 48,
+            "hits": 31,
+            "accuracy": 0.6458,
+            "mean_l2_px": 148.7
+          },
+          "shop": {
+            "count": 60,
+            "hits": 51,
+            "accuracy": 0.85,
+            "mean_l2_px": 105.17
+          },
+          "text": {
+            "count": 235,
+            "hits": 205,
+            "accuracy": 0.8723,
+            "mean_l2_px": 85.9
+          },
+          "web": {
+            "count": 200,
+            "hits": 154,
+            "accuracy": 0.77,
+            "mean_l2_px": 156.22
+          },
+          "windows": {
+            "count": 159,
+            "hits": 129,
+            "accuracy": 0.8113,
+            "mean_l2_px": 61.71
+          }
+        }
+      }
+    }
+  ]
+}

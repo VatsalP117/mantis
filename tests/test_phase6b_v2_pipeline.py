@@ -422,10 +422,14 @@ def test_default_bundle_prefers_v2_and_colab_pull_only_flag(tmp_path: Path, monk
     import mantis.runner.cli as cli_mod
     from scripts.colab_poll_and_train import parse_args
 
+    v3_6 = tmp_path / "v3_6bit_absent"
+    v3_4 = tmp_path / "v3_4bit_absent"
     v2_6 = tmp_path / "v2_6bit"
     v2_4 = tmp_path / "v2_4bit"
     v1_6 = tmp_path / "v1_6bit"
     v1_4 = tmp_path / "v1_4bit"
+    monkeypatch.setattr(cli_mod, "DEFAULT_V3_BUNDLE_DIR", v3_6)
+    monkeypatch.setattr(cli_mod, "FALLBACK_V3_BUNDLE_DIR", v3_4)
     monkeypatch.setattr(cli_mod, "DEFAULT_V2_BUNDLE_DIR", v2_6)
     monkeypatch.setattr(cli_mod, "FALLBACK_V2_BUNDLE_DIR", v2_4)
     monkeypatch.setattr(cli_mod, "DEFAULT_BUNDLE_DIR", v1_6)
