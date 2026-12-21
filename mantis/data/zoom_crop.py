@@ -38,6 +38,25 @@ class ZoomCropConfig:
     min_visible_fraction: float = 0.75  # require >=75% of target box inside crop
     max_target_area_frac: float = 0.65  # skip if target fills >65% of cropped view
     stride: int = 32
+    # Phase 8 multi-scale window + realistic Stage-1 off-center/edge jitter controls
+    min_window_px: int | None = None
+    max_window_px: int | None = None
+    edge_jitter_prob: float = 0.0
+    edge_jitter_fraction: float = 0.43
+
+    @classmethod
+    def v3_multiscale(cls, *, crop_size_px: int = 384) -> "ZoomCropConfig":
+        """Phase 8 Pillar 3 config: multi-scale 288-512px windows + edge-of-crop jitter."""
+        return cls(
+            crop_size_px=crop_size_px,
+            min_fraction=0.18,
+            max_fraction=0.58,
+            center_jitter_fraction=0.32,
+            min_window_px=288,
+            max_window_px=512,
+            edge_jitter_prob=0.30,
+            edge_jitter_fraction=0.43,
+        )
 
 
 def compute_zoom_crop_box(
@@ -128,16 +147,31 @@ def generate_zoom_crop_sample(
     # Sample a crop span mirroring Stage-2 runtime (compute_zoom_crop_box)
     frac_w = rng.uniform(cfg.min_fraction, cfg.max_fraction)
     frac_h = rng.uniform(cfg.min_fraction, cfg.max_fraction)
-    raw_w = max(float(cfg.crop_size_px), img_w * frac_w, bw * 1.6)
-    raw_h = max(float(cfg.crop_size_px), img_h * frac_h, bh * 1.6)
+    if cfg.min_window_px is not None and cfg.max_window_px is not None:
+        # Phase 8 multi-scale window: sample native pixel span [min_window_px..max_window_px]
+        # (e.g. 288-512 px) blended with fractional screen span so Retina and 1080p both train cleanly
+        lo_px = float(min(cfg.min_window_px, cfg.max_window_px))
+        hi_px = float(max(cfg.min_window_px, cfg.max_window_px))
+        if rng.random() < 0.60:
+            win_px = rng.uniform(lo_px, hi_px)
+            raw_w = max(win_px, bw * 1.6)
+            raw_h = max(win_px, bh * 1.6)
+        else:
+            raw_w = max(lo_px, img_w * frac_w, bw * 1.6)
+            raw_h = max(lo_px, img_h * frac_h, bh * 1.6)
+        min_floor_px = int(round(lo_px))
+    else:
+        raw_w = max(float(cfg.crop_size_px), img_w * frac_w, bw * 1.6)
+        raw_h = max(float(cfg.crop_size_px), img_h * frac_h, bh * 1.6)
+        min_floor_px = cfg.crop_size_px
 
     # Keep crop reasonably near-square so 384x384 resize preserves crisp pixels
     target_aspect = rng.uniform(0.8, 1.25)
     span = max(raw_w, raw_h)
     crop_w = int(round(min(max(raw_w, span * target_aspect), img_w * 0.72)))
     crop_h = int(round(min(max(raw_h, span / target_aspect), img_h * 0.72)))
-    crop_w = max(min(cfg.crop_size_px, img_w), min(crop_w, img_w))
-    crop_h = max(min(cfg.crop_size_px, img_h), min(crop_h, img_h))
+    crop_w = max(min(min_floor_px, img_w), min(crop_w, img_w))
+    crop_h = max(min(min_floor_px, img_h), min(crop_h, img_h))
 
     if crop_w >= int(img_w * 0.85) and crop_h >= int(img_h * 0.85):
         return None
@@ -145,11 +179,40 @@ def generate_zoom_crop_sample(
     # Jitter crop center around target center so the model never collapses to predicting (0.5, 0.5)
     cx = record.point_norm[0] * img_w
     cy = record.point_norm[1] * img_h
-    jx = rng.uniform(-cfg.center_jitter_fraction, cfg.center_jitter_fraction) * crop_w
-    jy = rng.uniform(-cfg.center_jitter_fraction, cfg.center_jitter_fraction) * crop_h
+    if cfg.edge_jitter_prob > 0.0 and rng.random() < cfg.edge_jitter_prob:
+        # Deliberate off-center crop simulating Stage-1 misses up to ~120 px where target lands near edge
+        edge_lo = min(0.24, cfg.edge_jitter_fraction)
+        edge_hi = max(edge_lo, cfg.edge_jitter_fraction)
+        axis = rng.choice(("x", "y", "both"))
+        if axis in ("x", "both"):
+            sign_x = -1.0 if rng.random() < 0.5 else 1.0
+            jx = sign_x * rng.uniform(edge_lo, edge_hi) * crop_w
+        else:
+            jx = rng.uniform(-cfg.center_jitter_fraction, cfg.center_jitter_fraction) * crop_w
+        if axis in ("y", "both"):
+            sign_y = -1.0 if rng.random() < 0.5 else 1.0
+            jy = sign_y * rng.uniform(edge_lo, edge_hi) * crop_h
+        else:
+            jy = rng.uniform(-cfg.center_jitter_fraction, cfg.center_jitter_fraction) * crop_h
+        is_edge_jitter = True
+    else:
+        jx = rng.uniform(-cfg.center_jitter_fraction, cfg.center_jitter_fraction) * crop_w
+        jy = rng.uniform(-cfg.center_jitter_fraction, cfg.center_jitter_fraction) * crop_h
+        is_edge_jitter = False
 
     crop_x1 = int(round((cx + jx) - crop_w / 2.0))
     crop_y1 = int(round((cy + jy) - crop_h / 2.0))
+    if is_edge_jitter:
+        # Ensure at least the target box (with a tiny 2px margin) stays inside the crop window
+        margin = 2.0
+        min_cx1 = int(round(bx2 + margin - crop_w))
+        max_cx1 = int(round(bx1 - margin))
+        min_cy1 = int(round(by2 + margin - crop_h))
+        max_cy1 = int(round(by1 - margin))
+        if min_cx1 <= max_cx1:
+            crop_x1 = max(min_cx1, min(crop_x1, max_cx1))
+        if min_cy1 <= max_cy1:
+            crop_y1 = max(min_cy1, min(crop_y1, max_cy1))
     crop_x1 = max(0, min(crop_x1, img_w - crop_w))
     crop_y1 = max(0, min(crop_y1, img_h - crop_h))
     crop_x2 = crop_x1 + crop_w
@@ -190,7 +253,8 @@ def generate_zoom_crop_sample(
         stride=cfg.stride,
     )
 
-    tags = tuple(dict.fromkeys([*record.tags, "zoom_crop"]))
+    extra_tags = ["zoom_crop", "edge_zoom_crop"] if is_edge_jitter else ["zoom_crop"]
+    tags = tuple(dict.fromkeys([*record.tags, *extra_tags]))
     candidate = replace(
         record,
         sample_id=f"{record.sample_id}{sample_id_suffix}",

@@ -1,0 +1,298 @@
+{
+  "bundle": "artifacts/phase8/mantis-v3-qwen3.5-0.8b-6bit",
+  "eval_dataset": "data/phase6b_evals/eval/everyday_macos_100.parquet",
+  "baseline_vision_cache_only": {
+    "enable_prefix_cache": false,
+    "bundle": "artifacts/phase8/mantis-v3-qwen3.5-0.8b-6bit",
+    "total_samples": 100,
+    "unique_screens": 25,
+    "accuracy_pct": 94.0,
+    "mean_l2_px": 3.874,
+    "fresh_latency": {
+      "n": 25,
+      "p50_ms": 252.82,
+      "p95_ms": 256.77,
+      "mean_ms": 250.59,
+      "min_ms": 240.56,
+      "max_ms": 263.36
+    },
+    "repeat_latency": {
+      "n": 75,
+      "p50_ms": 158.78,
+      "p95_ms": 163.93,
+      "mean_ms": 156.55,
+      "min_ms": 147.75,
+      "max_ms": 164.63
+    },
+    "fuzzy_hit_rate": "75/75",
+    "fuzzy_cached_latency": {
+      "n": 75,
+      "p50_ms": 158.78,
+      "p95_ms": 163.93,
+      "mean_ms": 156.55,
+      "min_ms": 147.75,
+      "max_ms": 164.63
+    },
+    "fuzzy_diff_overhead": {
+      "n": 100,
+      "p50_ms": 0.3,
+      "p95_ms": 0.67,
+      "mean_ms": 0.35,
+      "min_ms": 0.12,
+      "max_ms": 1.13
+    },
+    "fresh_breakdown_p50_ms": {
+      "resize_ms": 0.05,
+      "fuzzy_diff_ms": 0.3,
+      "preprocess_ms": 8.02,
+      "vision_ms": 98.36,
+      "llm_prefill_ms": 143.68,
+      "pointer_head_ms": 1.66
+    },
+    "cached_breakdown_p50_ms": {
+      "resize_ms": 0.06,
+      "fuzzy_diff_ms": 0.32,
+      "preprocess_ms": 10.0,
+      "vision_ms": 3.61,
+      "llm_prefill_ms": 142.5,
+      "pointer_head_ms": 1.56
+    },
+    "form_sim_fresh_ms": 242.23,
+    "form_sim_19x_fuzzy_repeat": {
+      "n": 19,
+      "p50_ms": 149.19,
+      "p95_ms": 152.26,
+      "mean_ms": 150.31,
+      "min_ms": 147.71,
+      "max_ms": 152.35
+    },
+    "memory": {
+      "weights_active_gb": 0.816,
+      "active_mlx_gb": 0.816,
+      "peak_mlx_gb": 1.306,
+      "rss_gb": 1.671
+    }
+  },
+  "phase7_fuzzy_prefix_kv_cache": {
+    "enable_prefix_cache": true,
+    "bundle": "artifacts/phase8/mantis-v3-qwen3.5-0.8b-6bit",
+    "total_samples": 100,
+    "unique_screens": 25,
+    "accuracy_pct": 95.0,
+    "mean_l2_px": 3.86,
+    "fresh_latency": {
+      "n": 25,
+      "p50_ms": 254.09,
+      "p95_ms": 258.44,
+      "mean_ms": 252.85,
+      "min_ms": 240.15,
+      "max_ms": 259.98
+    },
+    "repeat_latency": {
+      "n": 75,
+      "p50_ms": 15.52,
+      "p95_ms": 17.83,
+      "mean_ms": 15.73,
+      "min_ms": 12.64,
+      "max_ms": 24.8
+    },
+    "fuzzy_hit_rate": "75/75",
+    "fuzzy_cached_latency": {
+      "n": 75,
+      "p50_ms": 15.52,
+      "p95_ms": 17.83,
+      "mean_ms": 15.73,
+      "min_ms": 12.64,
+      "max_ms": 24.8
+    },
+    "fuzzy_diff_overhead": {
+      "n": 100,
+      "p50_ms": 0.48,
+      "p95_ms": 0.74,
+      "mean_ms": 0.46,
+      "min_ms": 0.12,
+      "max_ms": 0.91
+    },
+    "fresh_breakdown_p50_ms": {
+      "resize_ms": 0.09,
+      "fuzzy_diff_ms": 0.26,
+      "preprocess_ms": 6.7,
+      "vision_ms": 97.66,
+      "llm_prefill_ms": 147.98,
+      "pointer_head_ms": 1.45
+    },
+    "cached_breakdown_p50_ms": {
+      "resize_ms": 0.04,
+      "fuzzy_diff_ms": 0.51,
+      "preprocess_ms": 0.44,
+      "vision_ms": 0.0,
+      "llm_prefill_ms": 13.36,
+      "pointer_head_ms": 1.11
+    },
+    "form_sim_fresh_ms": 254.42,
+    "form_sim_19x_fuzzy_repeat": {
+      "n": 19,
+      "p50_ms": 14.19,
+      "p95_ms": 15.93,
+      "mean_ms": 14.62,
+      "min_ms": 13.87,
+      "max_ms": 17.55
+    },
+    "memory": {
+      "weights_active_gb": 0.816,
+      "active_mlx_gb": 0.84,
+      "peak_mlx_gb": 1.306,
+      "rss_gb": 1.552
+    }
+  },
+  "coordinate_parity": {
+    "n_compared": 100,
+    "mean_drift_px": 0.1564,
+    "p95_drift_px": 0.3419,
+    "max_drift_px": 1.5926,
+    "accuracy_delta_pp": 1.0
+  },
+  "live_e2e_macos_pipeline": {
+    "quartz_capture_backend": "quartz_in_memory",
+    "quartz_capture_size_px": [
+      2940,
+      1912
+    ],
+    "quartz_capture_latency": {
+      "n": 15,
+      "p50_ms": 8.68,
+      "p95_ms": 17.0,
+      "mean_ms": 10.16,
+      "min_ms": 7.39,
+      "max_ms": 32.24
+    },
+    "cgevent_click_build_latency": {
+      "n": 50,
+      "p50_ms": 0.0,
+      "p95_ms": 0.0,
+      "mean_ms": 0.02,
+      "min_ms": 0.0,
+      "max_ms": 0.6
+    },
+    "focused_ax_signature_latency": {
+      "n": 20,
+      "p50_ms": 0.24,
+      "p95_ms": 4.04,
+      "mean_ms": 3.89,
+      "min_ms": 0.22,
+      "max_ms": 72.96
+    },
+    "fuzzy_sig_and_diff_640x384": {
+      "n": 100,
+      "p50_ms": 0.18,
+      "p95_ms": 0.2,
+      "mean_ms": 0.19,
+      "min_ms": 0.18,
+      "max_ms": 0.21
+    },
+    "e2e_runner_fresh_step_ms": {
+      "capture_ms": 9.81,
+      "ground_ms": 253.86,
+      "click_inject_ms": 0.0,
+      "verify_ms": 0.0,
+      "retry_ms": 0.0,
+      "total_ms": 263.68,
+      "resize_ms": 15.1,
+      "fuzzy_diff_ms": 0.13,
+      "vision_ms": 93.76,
+      "llm_prefill_ms": 139.16,
+      "pointer_head_ms": 0.97
+    },
+    "e2e_runner_repeat_steps_ms": [
+      {
+        "capture_ms": 6.92,
+        "ground_ms": 28.13,
+        "click_inject_ms": 0.0,
+        "verify_ms": 0.0,
+        "retry_ms": 0.0,
+        "total_ms": 35.06,
+        "resize_ms": 14.17,
+        "fuzzy_diff_ms": 0.25,
+        "vision_ms": 0.0,
+        "llm_prefill_ms": 11.78,
+        "pointer_head_ms": 0.94
+      },
+      {
+        "capture_ms": 7.98,
+        "ground_ms": 28.08,
+        "click_inject_ms": 0.0,
+        "verify_ms": 0.0,
+        "retry_ms": 0.0,
+        "total_ms": 36.08,
+        "resize_ms": 14.17,
+        "fuzzy_diff_ms": 0.25,
+        "vision_ms": 0.0,
+        "llm_prefill_ms": 11.7,
+        "pointer_head_ms": 0.93
+      },
+      {
+        "capture_ms": 8.47,
+        "ground_ms": 28.31,
+        "click_inject_ms": 0.0,
+        "verify_ms": 0.0,
+        "retry_ms": 0.0,
+        "total_ms": 36.79,
+        "resize_ms": 14.21,
+        "fuzzy_diff_ms": 0.24,
+        "vision_ms": 0.0,
+        "llm_prefill_ms": 11.93,
+        "pointer_head_ms": 0.94
+      },
+      {
+        "capture_ms": 7.61,
+        "ground_ms": 28.81,
+        "click_inject_ms": 0.0,
+        "verify_ms": 0.0,
+        "retry_ms": 0.0,
+        "total_ms": 36.43,
+        "resize_ms": 14.36,
+        "fuzzy_diff_ms": 0.24,
+        "vision_ms": 0.0,
+        "llm_prefill_ms": 12.19,
+        "pointer_head_ms": 1.05
+      },
+      {
+        "capture_ms": 8.69,
+        "ground_ms": 29.13,
+        "click_inject_ms": 0.0,
+        "verify_ms": 0.0,
+        "retry_ms": 0.0,
+        "total_ms": 37.83,
+        "resize_ms": 15.2,
+        "fuzzy_diff_ms": 0.25,
+        "vision_ms": 0.0,
+        "llm_prefill_ms": 11.81,
+        "pointer_head_ms": 0.86
+      }
+    ],
+    "e2e_runner_repeat_total": {
+      "n": 5,
+      "p50_ms": 36.43,
+      "p95_ms": 37.62,
+      "mean_ms": 36.44,
+      "min_ms": 35.06,
+      "max_ms": 37.83
+    },
+    "e2e_runner_repeat_capture": {
+      "n": 5,
+      "p50_ms": 7.98,
+      "p95_ms": 8.65,
+      "mean_ms": 7.93,
+      "min_ms": 6.92,
+      "max_ms": 8.69
+    },
+    "e2e_runner_repeat_ground": {
+      "n": 5,
+      "p50_ms": 28.31,
+      "p95_ms": 29.07,
+      "mean_ms": 28.49,
+      "min_ms": 28.08,
+      "max_ms": 29.13
+    }
+  }
+}

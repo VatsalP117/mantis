@@ -647,6 +647,189 @@ else:
             local_chunks.rmdir()
 
 
+def _upload_checkpoint_chunked(
+    colab_bin: str,
+    session_name: str,
+    local_ckpt_dir: Path,
+    *,
+    remote_ckpt_dir: str = "/content/mantis/init_checkpoint",
+    chunk_mb: int = 100,
+    max_retries: int = 5,
+    log_file: Path | None = None,
+) -> str:
+    """Upload a local Mantis checkpoint dir in chunked tar pieces with SHA-256 verification.
+
+    Skips upload immediately if `remote_ckpt_dir/.source_sha256` already matches the local
+    checkpoint (ideal when reusing a live Colab session across pilot -> full continuation).
+    """
+    import hashlib
+
+    src_dir = Path(local_ckpt_dir).resolve()
+    if not (src_dir / "pointer_head.safetensors").exists():
+        raise FileNotFoundError(
+            f"Checkpoint directory missing pointer_head.safetensors: {src_dir}"
+        )
+
+    with tempfile.TemporaryDirectory(prefix="mantis_ckpt_up_") as tmpdir:
+        tmp = Path(tmpdir)
+        tar_path = tmp / "init_checkpoint.tar"
+        with tarfile.open(tar_path, "w") as tf:
+            for p in sorted(src_dir.rglob("*")):
+                if p.is_dir():
+                    continue
+                tf.add(p, arcname=str(p.relative_to(src_dir)))
+
+        h = hashlib.sha256()
+        with tar_path.open("rb") as fp:
+            while True:
+                buf = fp.read(4 * 1024 * 1024)
+                if not buf:
+                    break
+                h.update(buf)
+        expected_sha = h.hexdigest()
+        total_mb = tar_path.stat().st_size / 1e6
+
+        # Fast path: check if identical checkpoint is already extracted on this VM
+        check_code = f"""
+from pathlib import Path
+marker = Path({remote_ckpt_dir!r}) / '.source_sha256'
+head = Path({remote_ckpt_dir!r}) / 'pointer_head.safetensors'
+ok = marker.exists() and head.exists() and marker.read_text(encoding='utf-8').strip() == {expected_sha!r}
+print('MANTIS_CKPT_CACHED::' + ('1' if ok else '0'), flush=True)
+"""
+        try:
+            chk = subprocess.run(
+                [colab_bin, "exec", "-s", session_name, "--timeout", "45"],
+                input=check_code,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            if chk.returncode == 0 and "MANTIS_CKPT_CACHED::1" in chk.stdout:
+                print(
+                    f"[colab] Reusing cached remote checkpoint at {remote_ckpt_dir} "
+                    f"(SHA-256 {expected_sha[:12]} matches; skipped {total_mb:.1f} MB upload).",
+                    flush=True,
+                )
+                return remote_ckpt_dir
+        except Exception:
+            pass
+
+        chunk_bytes = chunk_mb * 1024 * 1024
+        parts: list[Path] = []
+        with tar_path.open("rb") as fp:
+            part_idx = 0
+            while True:
+                data = fp.read(chunk_bytes)
+                if not data:
+                    break
+                part_path = tmp / f"part_{part_idx:03d}"
+                part_path.write_bytes(data)
+                parts.append(part_path)
+                part_idx += 1
+
+        remote_chunk_dir = "/content/mantis_init_ckpt_chunks"
+        prep_rc = _stream_colab_exec(
+            colab_bin,
+            session_name,
+            (
+                f"import shutil; from pathlib import Path\n"
+                f"d = Path({remote_chunk_dir!r})\n"
+                f"if d.exists(): shutil.rmtree(d)\n"
+                f"d.mkdir(parents=True, exist_ok=True)\n"
+            ),
+            log_file=log_file,
+            idle_timeout=60.0,
+            wall_timeout_s=120.0,
+        )
+        if prep_rc != 0:
+            raise RuntimeError("Failed to prepare remote checkpoint chunk dir.")
+
+        print(
+            f"[colab] Uploading checkpoint {src_dir} ({total_mb:.1f} MB across "
+            f"{len(parts)} chunk(s), {chunk_mb} MB each)...",
+            flush=True,
+        )
+        for idx, part in enumerate(parts, start=1):
+            ok = False
+            for attempt in range(1, max_retries + 1):
+                t_c0 = time.monotonic()
+                try:
+                    up = subprocess.run(
+                        [
+                            colab_bin,
+                            "upload",
+                            "-s",
+                            session_name,
+                            str(part),
+                            f"{remote_chunk_dir}/{part.name}",
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=300,
+                    )
+                    if up.returncode == 0:
+                        dt = max(0.01, time.monotonic() - t_c0)
+                        mb = part.stat().st_size / 1e6
+                        print(
+                            f"[colab]   upload chunk {idx}/{len(parts)} ({part.name}): "
+                            f"{mb:.1f} MB in {dt:.1f}s ({mb / dt:.1f} MB/s)",
+                            flush=True,
+                        )
+                        ok = True
+                        break
+                    detail = (up.stderr or up.stdout or f"exit {up.returncode}").strip().splitlines()[-1][:140]
+                except subprocess.TimeoutExpired:
+                    detail = "timeout (300s)"
+                print(
+                    f"[colab warn] Upload chunk {part.name} failed ({detail}); retry {attempt}/{max_retries}...",
+                    flush=True,
+                )
+                time.sleep(5)
+            if not ok:
+                raise RuntimeError(f"Failed to upload checkpoint chunk {part.name}")
+
+        part_names = [p.name for p in parts]
+        assemble_code = f"""
+import hashlib, shutil, tarfile
+from pathlib import Path
+
+chunk_dir = Path({remote_chunk_dir!r})
+tar_out = Path('/content/mantis_init_checkpoint.tar')
+h = hashlib.sha256()
+with tar_out.open('wb') as out_f:
+    for name in {part_names!r}:
+        data = (chunk_dir / name).read_bytes()
+        h.update(data)
+        out_f.write(data)
+got_sha = h.hexdigest()
+if got_sha != {expected_sha!r}:
+    raise RuntimeError(f'Uploaded checkpoint SHA-256 mismatch: got {{got_sha}} != expected ' + {expected_sha!r})
+
+dst = Path({remote_ckpt_dir!r})
+if dst.exists():
+    shutil.rmtree(dst)
+dst.mkdir(parents=True, exist_ok=True)
+with tarfile.open(tar_out, 'r') as tf:
+    tf.extractall(dst)
+(dst / '.source_sha256').write_text(got_sha + '\\n', encoding='utf-8')
+tar_out.unlink(missing_ok=True)
+shutil.rmtree(chunk_dir, ignore_errors=True)
+print('[remote] Verified & extracted init checkpoint into', dst, '(SHA-256', got_sha[:12] + ')', flush=True)
+"""
+        rc = _stream_colab_exec(
+            colab_bin,
+            session_name,
+            assemble_code,
+            log_file=log_file,
+            idle_timeout=180.0,
+            wall_timeout_s=360.0,
+        )
+        if rc != 0:
+            raise RuntimeError(f"Failed to verify/extract uploaded checkpoint (exit {rc})")
+        return remote_ckpt_dir
+
+
 def _stream_colab_exec(
     colab_bin: str,
     session_name: str,
@@ -892,7 +1075,11 @@ def run_remote_phase4_pipeline(
     preset: str,
     data_prep_args: list[str],
     train_extra_args: list[str],
+    mine_extra_args: list[str] | None = None,
+    upload_checkpoint: Path | None = None,
+    remote_data_dir: str = "/content/mantis/data/phase4_colab",
     skip_data_prep: bool = False,
+    run_mining: bool = False,
     pull_only: bool = False,
     install_playwright: bool = False,
     include_pilot_train: bool = False,
@@ -970,13 +1157,22 @@ print('[remote] torch:', torch.__version__, 'cuda:', torch.cuda.is_available(),
         if rc != 0:
             raise RuntimeError(f"Remote bootstrap failed with exit code {rc}")
 
+        remote_ckpt_dir: str | None = None
+        if upload_checkpoint is not None:
+            remote_ckpt_dir = _upload_checkpoint_chunked(
+                colab_bin,
+                session.session_name,
+                upload_checkpoint,
+                log_file=log_file,
+            )
+
         if not skip_data_prep:
             prep_cmd = [
                 "python3",
                 "-u",
                 "scripts/phase4_prepare_colab_data.py",
                 "--data-dir",
-                "/content/mantis/data/phase4_colab",
+                remote_data_dir,
                 "--everyday-eval-parquet",
                 "/content/mantis/data/phase3_pilot/eval/everyday_macos_100.parquet",
                 *data_prep_args,
@@ -994,6 +1190,45 @@ print('[remote] torch:', torch.__version__, 'cuda:', torch.cuda.is_available(),
             if rc != 0:
                 raise RuntimeError(f"Remote data prep failed with exit code {rc}")
 
+        effective_train_data_dir = remote_data_dir
+        if run_mining:
+            mined_dir = f"{remote_data_dir.rstrip('/')}_mined"
+            mine_cmd = [
+                "python3",
+                "-u",
+                "scripts/phase8_mine_hard_examples.py",
+                "--checkpoint",
+                remote_ckpt_dir or "/content/mantis/init_checkpoint",
+                "--data-dir",
+                remote_data_dir,
+                "--output-dir",
+                mined_dir,
+                *(mine_extra_args or []),
+            ]
+            print(f"[colab] Running detached hard-example mining: {' '.join(mine_cmd)}", flush=True)
+            rc = _run_detached_remote_cmd(
+                colab_bin,
+                session.session_name,
+                cwd=remote_work,
+                cmd=mine_cmd,
+                remote_log=f"/content/mantis/logs/{run_name}_mine.log",
+                local_log_file=log_file,
+                poll_interval_s=15.0,
+            )
+            if rc != 0:
+                raise RuntimeError(f"Remote hard-example mining failed with exit code {rc}")
+            effective_train_data_dir = mined_dir
+
+        extra_train = list(train_extra_args)
+        if "--data-dir" not in extra_train:
+            extra_train = ["--data-dir", effective_train_data_dir, *extra_train]
+        if (
+            remote_ckpt_dir is not None
+            and "--init-from" not in extra_train
+            and "--init-from-checkpoint" not in extra_train
+        ):
+            extra_train = ["--init-from-checkpoint", remote_ckpt_dir, *extra_train]
+
         train_cmd = [
             "python3",
             "-u",
@@ -1004,7 +1239,7 @@ print('[remote] torch:', torch.__version__, 'cuda:', torch.cuda.is_available(),
             run_name,
             "--output-dir",
             remote_out,
-            *train_extra_args,
+            *extra_train,
         ]
         print(f"[colab] Launching detached training: {' '.join(train_cmd)}", flush=True)
         rc = _run_detached_remote_cmd(
@@ -1259,6 +1494,27 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Extra CLI flags passed to `scripts/phase4_train.py` (quoted string).",
     )
     parser.add_argument(
+        "--upload-checkpoint",
+        type=Path,
+        default=None,
+        help="Local checkpoint dir (e.g. artifacts/phase6b/mantis_v2_final/best) to upload for warm-start continuation.",
+    )
+    parser.add_argument(
+        "--remote-data-dir",
+        default="/content/mantis/data/phase4_colab",
+        help="Remote data directory on the Colab VM (default: /content/mantis/data/phase4_colab).",
+    )
+    parser.add_argument(
+        "--run-mining",
+        action="store_true",
+        help="Run `scripts/phase8_mine_hard_examples.py` on the Colab VM between data prep and training.",
+    )
+    parser.add_argument(
+        "--mine-args",
+        default="",
+        help="Extra CLI flags passed to `scripts/phase8_mine_hard_examples.py` (quoted string).",
+    )
+    parser.add_argument(
         "--artifacts-root",
         type=Path,
         default=Path("artifacts/phase4"),
@@ -1335,7 +1591,11 @@ def main(argv: list[str] | None = None) -> int:
             preset=args.preset,
             data_prep_args=shlex.split(args.data_prep_args),
             train_extra_args=shlex.split(args.train_args),
+            mine_extra_args=shlex.split(args.mine_args),
+            upload_checkpoint=args.upload_checkpoint,
+            remote_data_dir=args.remote_data_dir,
             skip_data_prep=args.skip_data_prep,
+            run_mining=args.run_mining,
             pull_only=args.pull_only,
             install_playwright=args.install_playwright,
             include_pilot_train=args.include_pilot_train,

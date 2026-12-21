@@ -33,6 +33,7 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from mantis.data.adapters import (
+    load_aria_ui_desktop_records,
     load_screenspot_v2_records,
     parse_os_atlas_screenshot_entry,
     stream_screenspot_pro_records,
@@ -50,6 +51,7 @@ def load_os_atlas_desktop_records(
     domains: tuple[str, ...] = ("macos",),
     limit_per_domain: int = 4000,
     max_elements_per_screen: int = 8,
+    prioritize_icons: bool = False,
     max_width: int = 640,
     max_height: int = 400,
     zoom_crop_ratio: float = 0.0,
@@ -99,6 +101,7 @@ def load_os_atlas_desktop_records(
                     split="train",
                     max_elements_per_screen=max_elements_per_screen,
                     interactive_only=True,
+                    prioritize_icons=prioritize_icons,
                     max_width=max_width,
                     max_height=max_height,
                     image_store_dir=image_store_dir,
@@ -138,7 +141,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--wave-ui-limit", type=int, default=4000)
     parser.add_argument("--seeclick-limit", type=int, default=0)
     parser.add_argument("--seeclick-max-per-screen", type=int, default=6)
+    parser.add_argument("--seeclick-shard-offset", type=int, default=0)
+    parser.add_argument("--seeclick-icon-heavy", action="store_true")
     parser.add_argument("--showui-desktop-limit", type=int, default=0)
+    parser.add_argument(
+        "--aria-ui-splits",
+        default="",
+        help="Comma-separated Aria-UI clean desktop splits to include (fix_batch2,fix or empty to skip).",
+    )
+    parser.add_argument("--aria-ui-limit", type=int, default=0)
+    parser.add_argument("--aria-ui-max-per-screen", type=int, default=12)
     parser.add_argument(
         "--os-atlas-domains",
         default="macos",
@@ -146,9 +158,18 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--os-atlas-limit-per-domain", type=int, default=4000)
     parser.add_argument("--os-atlas-max-per-screen", type=int, default=8)
+    parser.add_argument("--os-atlas-prioritize-icons", action="store_true")
     parser.add_argument("--playwright-train", type=int, default=0)
     parser.add_argument("--zoom-crop-ratio", type=float, default=0.0)
     parser.add_argument("--zoom-crop-size", type=int, default=384)
+    parser.add_argument(
+        "--zoom-multiscale",
+        action="store_true",
+        help="Enable Phase 8 multi-scale (288-512px) + realistic Stage-1 edge-jitter zoom crops.",
+    )
+    parser.add_argument("--zoom-min-window-px", type=int, default=None)
+    parser.add_argument("--zoom-max-window-px", type=int, default=None)
+    parser.add_argument("--zoom-edge-jitter-prob", type=float, default=None)
     parser.add_argument(
         "--externalize-images",
         action="store_true",
@@ -177,7 +198,33 @@ def main(argv: list[str] | None = None) -> int:
 
     image_store_dir = (args.data_dir / "images") if args.externalize_images else None
     image_path_base = args.data_dir if args.externalize_images else None
-    zoom_cfg = ZoomCropConfig(crop_size_px=args.zoom_crop_size)
+    if args.zoom_multiscale:
+        base_z = ZoomCropConfig.v3_multiscale(crop_size_px=args.zoom_crop_size)
+        zoom_cfg = ZoomCropConfig(
+            crop_size_px=base_z.crop_size_px,
+            min_fraction=base_z.min_fraction,
+            max_fraction=base_z.max_fraction,
+            center_jitter_fraction=base_z.center_jitter_fraction,
+            min_window_px=(
+                args.zoom_min_window_px if args.zoom_min_window_px is not None else base_z.min_window_px
+            ),
+            max_window_px=(
+                args.zoom_max_window_px if args.zoom_max_window_px is not None else base_z.max_window_px
+            ),
+            edge_jitter_prob=(
+                args.zoom_edge_jitter_prob
+                if args.zoom_edge_jitter_prob is not None
+                else base_z.edge_jitter_prob
+            ),
+            edge_jitter_fraction=base_z.edge_jitter_fraction,
+        )
+    else:
+        zoom_cfg = ZoomCropConfig(
+            crop_size_px=args.zoom_crop_size,
+            min_window_px=args.zoom_min_window_px,
+            max_window_px=args.zoom_max_window_px,
+            edge_jitter_prob=args.zoom_edge_jitter_prob or 0.0,
+        )
 
     eval_splits: dict[str, list[GroundingRecord]] = {}
     firewall = LeakageFirewall(dhash_threshold=4)
@@ -305,13 +352,16 @@ def main(argv: list[str] | None = None) -> int:
     if args.seeclick_limit > 0:
         print(
             f"[train] Streaming up to {args.seeclick_limit} real web records from moondream/seeclick "
-            f"(max_per_screen={args.seeclick_max_per_screen}, zoom_ratio={args.zoom_crop_ratio})...",
+            f"(max_per_screen={args.seeclick_max_per_screen}, shard_offset={args.seeclick_shard_offset}, "
+            f"icon_heavy={args.seeclick_icon_heavy}, zoom_ratio={args.zoom_crop_ratio})...",
             flush=True,
         )
         sc_recs = list(
             stream_seeclick_records(
                 limit=args.seeclick_limit,
                 max_elements_per_screen=args.seeclick_max_per_screen,
+                shard_offset=args.seeclick_shard_offset,
+                icon_heavy=args.seeclick_icon_heavy,
                 max_width=args.max_width,
                 max_height=args.max_height,
                 zoom_crop_ratio=args.zoom_crop_ratio,
@@ -323,8 +373,41 @@ def main(argv: list[str] | None = None) -> int:
             )
         )
         n_zoom = sum(1 for r in sc_recs if "zoom_crop" in r.tags)
-        print(f"[train] Collected {len(sc_recs)} clean SeeClick web records ({n_zoom} zoom crops).", flush=True)
+        n_icons = sum(1 for r in sc_recs if r.element_type == "icon")
+        print(
+            f"[train] Collected {len(sc_recs)} clean SeeClick web records ({n_icons} icons, {n_zoom} zoom crops).",
+            flush=True,
+        )
         raw_train.extend(sc_recs)
+
+    aria_splits = tuple(s.strip() for s in args.aria_ui_splits.split(",") if s.strip())
+    if aria_splits and args.aria_ui_limit > 0:
+        print(
+            f"[train] Loading up to {args.aria_ui_limit} desktop records from Aria-UI/Aria-UI_Data "
+            f"(splits={aria_splits}, max_per_screen={args.aria_ui_max_per_screen}, zoom_ratio={args.zoom_crop_ratio})...",
+            flush=True,
+        )
+        aria_recs = load_aria_ui_desktop_records(
+            splits=aria_splits,
+            limit=args.aria_ui_limit,
+            max_elements_per_screen=args.aria_ui_max_per_screen,
+            prioritize_icons=True,
+            max_width=args.max_width,
+            max_height=args.max_height,
+            zoom_crop_ratio=args.zoom_crop_ratio,
+            zoom_config=zoom_cfg,
+            image_store_dir=image_store_dir,
+            image_path_base=image_path_base,
+            firewall=firewall,
+            seed=args.seed + 303,
+        )
+        n_zoom = sum(1 for r in aria_recs if "zoom_crop" in r.tags)
+        n_icons = sum(1 for r in aria_recs if r.element_type == "icon")
+        print(
+            f"[train] Collected {len(aria_recs)} clean Aria-UI desktop records ({n_icons} icons, {n_zoom} zoom crops).",
+            flush=True,
+        )
+        raw_train.extend(aria_recs)
 
     if args.showui_desktop_limit > 0:
         print(
@@ -357,6 +440,7 @@ def main(argv: list[str] | None = None) -> int:
             domains=atlas_domains,
             limit_per_domain=args.os_atlas_limit_per_domain,
             max_elements_per_screen=args.os_atlas_max_per_screen,
+            prioritize_icons=args.os_atlas_prioritize_icons,
             max_width=args.max_width,
             max_height=args.max_height,
             zoom_crop_ratio=args.zoom_crop_ratio,
@@ -414,10 +498,13 @@ def main(argv: list[str] | None = None) -> int:
         "externalize_images": bool(args.externalize_images),
         "zoom_crop_ratio": float(args.zoom_crop_ratio),
         "zoom_crop_size": int(args.zoom_crop_size),
+        "zoom_multiscale": bool(args.zoom_multiscale),
         "train_total": len(clean_train),
         "train_zoom_crops": sum(1 for r in clean_train if "zoom_crop" in r.tags),
+        "train_edge_zoom_crops": sum(1 for r in clean_train if "edge_zoom_crop" in r.tags),
         "train_full_screen": sum(1 for r in clean_train if "zoom_crop" not in r.tags),
         "train_by_source": dict(sorted(Counter(r.source for r in clean_train).items())),
+        "train_by_element_type": dict(sorted(Counter(r.element_type for r in clean_train).items())),
         "train_micro_targets": sum(1 for r in clean_train if "micro_target" in r.tags),
         "train_shards": shard_paths,
         "eval_counts": {k: len(v) for k, v in eval_splits.items()},

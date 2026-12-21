@@ -1,9 +1,10 @@
 """Verified dataset adapters for public GUI grounding benchmarks & training corpora.
 
-Each adapter matches the live Hugging Face schema verified in Phase 3 & Phase 6B:
+Each adapter matches the live Hugging Face schema verified in Phase 3, Phase 6B & Phase 8:
 - agentsea/wave-ui(-25k):      bbox=[x1, y1, x2, y2] px; rich intent in name/purpose/description/OCR
 - moondream/seeclick:          271k 1920x1080 real web pages; elements=[{instruction, bbox, data_type}]
 - showlab/ShowUI-desktop:      7.5k 3360x2100 native macOS desktop pairs (4 instruction styles)
+- Aria-UI/Aria-UI_Data:        desktop fix/fix_batch2 JSON+zip; rich icon captions & natural instructions
 - OS-Copilot/OS-Atlas-data:    bbox=[x1, y1, x2, y2] ALREADY normalized [0, 1]; macOS/Linux/Windows JSON+zip
 - OS-Copilot/ScreenSpot-v2:    bbox=[x, y, w, h] px; desktop/web/mobile JSON + screenspotv2_image.zip
 - TIGER-Lab/ScreenSpot-Pro:    bbox="[x1, y1, x2, y2]" JSON string px; img_size="[W, H]"; Parquet
@@ -316,6 +317,7 @@ def parse_os_atlas_screenshot_entry(
     split: str = "train",
     max_elements_per_screen: int = 8,
     interactive_only: bool = True,
+    prioritize_icons: bool = False,
     max_width: int | None = 640,
     max_height: int | None = 400,
     hygiene_config: HygieneConfig | None = None,
@@ -329,7 +331,37 @@ def parse_os_atlas_screenshot_entry(
     """Parse one `OS-Copilot/OS-Atlas-data` screenshot entry (already normalized [0, 1] bboxes)."""
     img_filename = str(entry.get("img_filename", "unknown.png"))
     elements = list(entry.get("elements") or [])
-    if rng is not None and len(elements) > max_elements_per_screen:
+    local_rng = rng or random.Random(42)
+    if prioritize_icons and len(elements) > max_elements_per_screen:
+        icon_like: list[dict[str, Any]] = []
+        other_els: list[dict[str, Any]] = []
+        for el in elements:
+            if not isinstance(el, dict):
+                continue
+            raw_role = str(el.get("data_type") or "")
+            el_t = _normalize_element_type(raw_role)
+            is_small = False
+            try:
+                bv = _parse_sequence_field(el["bbox"])
+                if len(bv) == 4:
+                    bx1, by1, bx2, by2 = bv
+                    if max(abs(bx1), abs(by1), abs(bx2), abs(by2)) <= 1.5:
+                        bw_px = abs(bx2 - bx1) * image.width
+                        bh_px = abs(by2 - by1) * image.height
+                    else:
+                        bw_px = abs(bx2 - bx1)
+                        bh_px = abs(by2 - by1)
+                    is_small = (bw_px <= 44.0 and bh_px <= 44.0)
+            except Exception:
+                pass
+            if el_t in ("icon", "checkbox") or is_small:
+                icon_like.append(el)
+            else:
+                other_els.append(el)
+        local_rng.shuffle(icon_like)
+        local_rng.shuffle(other_els)
+        elements = icon_like + other_els
+    elif rng is not None and len(elements) > max_elements_per_screen:
         rng.shuffle(elements)
     records: list[GroundingRecord] = []
 
@@ -357,7 +389,6 @@ def parse_os_atlas_screenshot_entry(
     if firewall is not None and firewall.check_eval_leak(img_template) is not None:
         return []
 
-    local_rng = rng or random.Random(42)
     full_count = 0
     for idx, el in enumerate(elements):
         if full_count >= max_elements_per_screen:
@@ -503,6 +534,7 @@ def parse_seeclick_screen_row(
     screen_index: int,
     split: str = "train",
     max_elements_per_screen: int = 6,
+    icon_heavy: bool = False,
     max_width: int | None = 640,
     max_height: int | None = 400,
     hygiene_config: HygieneConfig | None = None,
@@ -517,6 +549,8 @@ def parse_seeclick_screen_row(
 
     Prioritizes `hover`/icon elements (aria tooltips on icons & buttons) alongside
     diverse text controls so Mantis improves strongly on both web icons and web text.
+    When `icon_heavy=True`, allows all slots to go to hover/icon/small-control elements
+    and downsamples text-only screens to maximize icon & toolbar training density.
     """
     image = row.get("image")
     if image is None:
@@ -536,11 +570,45 @@ def parse_seeclick_screen_row(
 
     local_rng = rng or random.Random(42 + screen_index)
     # Prioritize icon/hover tooltips first, then shuffled text links/buttons
-    hover_els = [e for e in elements_raw if isinstance(e, dict) and str(e.get("data_type", "")).lower() in ("hover", "icon")]
-    other_els = [e for e in elements_raw if isinstance(e, dict) and e not in hover_els]
+    hover_els = [
+        e for e in elements_raw
+        if isinstance(e, dict) and str(e.get("data_type", "")).lower() in ("hover", "icon")
+    ]
+    small_els: list[dict[str, Any]] = []
+    other_els: list[dict[str, Any]] = []
+    for e in elements_raw:
+        if not isinstance(e, dict) or e in hover_els:
+            continue
+        is_small = False
+        if icon_heavy:
+            try:
+                bv = _parse_sequence_field(e["bbox"])
+                if len(bv) == 4:
+                    bx1, by1, bx2, by2 = bv
+                    if max(abs(bx1), abs(by1), abs(bx2), abs(by2)) <= 1.5:
+                        bw_px = abs(bx2 - bx1) * native_img.width
+                        bh_px = abs(by2 - by1) * native_img.height
+                    else:
+                        bw_px = abs(bx2 - bx1)
+                        bh_px = abs(by2 - by1)
+                    is_small = (bw_px <= 40.0 and bh_px <= 40.0)
+            except Exception:
+                pass
+        if is_small:
+            small_els.append(e)
+        else:
+            other_els.append(e)
+
     local_rng.shuffle(hover_els)
+    local_rng.shuffle(small_els)
     local_rng.shuffle(other_els)
-    ordered = hover_els[: max(2, max_elements_per_screen // 2)] + other_els
+    if icon_heavy:
+        # Take as many hover/icon + small controls as available, keeping at most 1-2 regular text links
+        if not hover_els and not small_els and local_rng.random() < 0.65:
+            return []
+        ordered = hover_els + small_els + other_els[: max(1, max_elements_per_screen // 3)]
+    else:
+        ordered = hover_els[: max(2, max_elements_per_screen // 2)] + other_els
 
     base_stub = GroundingRecord(
         sample_id="stub",
@@ -729,6 +797,7 @@ def _iter_hf_parquet_rows_fast(
     repo_id: str,
     *,
     split: str = "train",
+    shard_offset: int = 0,
     max_shards: int | None = None,
     batch_size: int = 128,
     download_batch_shards: int = 8,
@@ -750,6 +819,8 @@ def _iter_hf_parquet_rows_fast(
         yield from load_dataset(repo_id, split=split, streaming=True)
         return
 
+    if shard_offset > 0:
+        shards = shards[shard_offset:]
     if max_shards is not None and max_shards > 0:
         shards = shards[:max_shards]
 
@@ -905,6 +976,8 @@ def stream_seeclick_records(
     *,
     limit: int = 40000,
     max_elements_per_screen: int = 6,
+    shard_offset: int = 0,
+    icon_heavy: bool = False,
     max_width: int | None = 640,
     max_height: int | None = 400,
     zoom_crop_ratio: float = 0.0,
@@ -916,11 +989,13 @@ def stream_seeclick_records(
 ) -> Iterator[GroundingRecord]:
     """Stream real 1920x1080 web grounding records from `moondream/seeclick`."""
     rng = random.Random(seed)
-    # Each shard has ~1,060 screens (~5,000-7,000 clean pairs); download only needed shards in parallel
-    est_shards = max(4, (limit // 3500) + 4)
+    # Each shard has ~1,060 screens (~5,000-7,000 clean pairs; fewer per shard in icon_heavy mode)
+    per_shard_est = 1600 if icon_heavy else 3500
+    est_shards = max(4, (limit // per_shard_est) + 6)
     ds = _iter_hf_parquet_rows_fast(
         "moondream/seeclick",
         split="train",
+        shard_offset=shard_offset,
         max_shards=est_shards,
         download_batch_shards=6,
     )
@@ -931,8 +1006,9 @@ def stream_seeclick_records(
         try:
             recs = parse_seeclick_screen_row(
                 row,
-                screen_index=screen_idx,
+                screen_index=screen_idx + shard_offset * 10000,
                 max_elements_per_screen=max_elements_per_screen,
+                icon_heavy=icon_heavy,
                 max_width=max_width,
                 max_height=max_height,
                 image_store_dir=image_store_dir,
@@ -1016,4 +1092,355 @@ def load_screenspot_v2_records(
                 if rec is not None:
                     records.append(rec)
                     count += 1
+    return records
+
+
+# Verified clean Aria-UI desktop splits (never uses deprecated `screenshots.zip` which has image mapping bugs)
+ARIA_UI_DESKTOP_SPLITS: dict[str, tuple[str, str]] = {
+    "fix_batch2": (
+        "desktop/aria_ui_desktop_fix_batch_2_with_instructions.json",
+        "desktop/screenshots_fix_batch2.zip",
+    ),
+    "fix": (
+        "desktop/aria_ui_desktop_fix_with_instructions.json",
+        "desktop/screenshots_fix.zip",
+    ),
+}
+
+
+def iter_json_array_items(json_path: str | Path, *, chunk_size: int = 4 * 1024 * 1024) -> Iterator[Any]:
+    """Stream top-level items from a large JSON array file without loading the full AST into RAM."""
+    decoder = json.JSONDecoder()
+    with Path(json_path).open("r", encoding="utf-8") as fp:
+        buf = ""
+        eof = False
+        started = False
+        pos = 0
+
+        while True:
+            if not eof and len(buf) - pos < chunk_size // 2:
+                chunk = fp.read(chunk_size)
+                if chunk:
+                    buf = buf[pos:] + chunk
+                    pos = 0
+                else:
+                    eof = True
+
+            while pos < len(buf) and buf[pos] in " \t\r\n":
+                pos += 1
+
+            if not started:
+                if pos >= len(buf):
+                    if eof:
+                        return
+                    continue
+                if buf[pos] != "[":
+                    raise ValueError(f"Expected JSON array starting with '[' in {json_path}")
+                started = True
+                pos += 1
+                continue
+
+            if pos >= len(buf):
+                if eof:
+                    return
+                continue
+
+            ch = buf[pos]
+            if ch == ",":
+                pos += 1
+                continue
+            if ch == "]":
+                return
+
+            try:
+                obj, next_pos = decoder.raw_decode(buf, pos)
+            except json.JSONDecodeError:
+                if eof:
+                    raise
+                chunk = fp.read(chunk_size)
+                if not chunk:
+                    eof = True
+                else:
+                    buf = buf[pos:] + chunk
+                    pos = 0
+                continue
+
+            pos = next_pos
+            yield obj
+
+
+def _clean_aria_ui_text(val: Any) -> str:
+    s = str(val or "").strip()
+    if s in ('""', "''", "None", "null", "N/A"):
+        return ""
+    if len(s) >= 2 and ((s[0] == '"' and s[-1] == '"') or (s[0] == "'" and s[-1] == "'")):
+        s = s[1:-1].strip()
+    return s
+
+
+def _is_aria_ui_icon_element(el: dict[str, Any], bw_px: float, bh_px: float) -> bool:
+    tag = str(el.get("tag") or "").strip().lower()
+    text = _clean_aria_ui_text(el.get("text"))
+    caption = _clean_aria_ui_text(el.get("element_caption")).lower()
+    if "icon" in tag or "image" in tag or "icon" in caption:
+        return True
+    if not text and bw_px <= 56.0 and bh_px <= 56.0:
+        return True
+    if bw_px <= 36.0 and bh_px <= 36.0:
+        return True
+    return False
+
+
+def parse_aria_ui_desktop_entry(
+    entry: dict[str, Any],
+    image: Image.Image,
+    *,
+    split_tag: str = "fix_batch2",
+    split: str = "train",
+    max_elements_per_screen: int = 12,
+    prioritize_icons: bool = True,
+    max_width: int | None = 640,
+    max_height: int | None = 400,
+    hygiene_config: HygieneConfig | None = None,
+    image_store_dir: Path | None = None,
+    image_path_base: Path | None = None,
+    zoom_crop_ratio: float = 0.0,
+    zoom_config: ZoomCropConfig | None = None,
+    firewall: LeakageFirewall | None = None,
+    rng: random.Random | None = None,
+) -> list[GroundingRecord]:
+    """Parse one `Aria-UI/Aria-UI_Data` desktop screenshot entry (with natural instructions & icon captions)."""
+    img_filename = str(entry.get("img_file") or entry.get("img_filename") or "unknown.png")
+    elements = [e for e in (entry.get("elements") or []) if isinstance(e, dict)]
+    if not elements:
+        return []
+
+    native_img = image.convert("RGB")
+    base_stub = GroundingRecord(
+        sample_id="stub",
+        source="aria_ui_desktop",
+        split=split,
+        width=native_img.width,
+        height=native_img.height,
+        instruction="stub",
+        raw_label="stub",
+        bbox_norm=(0.0, 0.0, 1.0, 1.0),
+        point_norm=(0.5, 0.5),
+    )
+    img_template = finalize_record_with_image(
+        base_stub,
+        native_img,
+        max_width=max_width,
+        max_height=max_height,
+        image_store_dir=image_store_dir,
+        image_path_base=image_path_base,
+    )
+    # Check parent screenshot against eval firewall BEFORE emitting full OR zoom-cropped views
+    if firewall is not None and firewall.check_eval_leak(img_template) is not None:
+        return []
+
+    local_rng = rng or random.Random(42)
+
+    parsed_candidates: list[tuple[bool, dict[str, Any], tuple[float, float, float, float]]] = []
+    for el in elements:
+        pos = el.get("position (top-left x&y)") or el.get("position")
+        size = el.get("size (w&h)") or el.get("size")
+        if pos is None or size is None:
+            continue
+        try:
+            px_vals = _parse_sequence_field(pos)
+            sz_vals = _parse_sequence_field(size)
+        except Exception:
+            continue
+        if len(px_vals) != 2 or len(sz_vals) != 2:
+            continue
+        x, y = px_vals
+        w, h = sz_vals
+        if w <= 1.0 or h <= 1.0:
+            continue
+        bbox_norm = xywh_px_to_norm(x, y, w, h, native_img.width, native_img.height)
+        is_icon = _is_aria_ui_icon_element(el, w, h)
+        parsed_candidates.append((is_icon, el, bbox_norm))
+
+    if prioritize_icons:
+        icons = [c for c in parsed_candidates if c[0]]
+        non_icons = [c for c in parsed_candidates if not c[0]]
+        local_rng.shuffle(icons)
+        local_rng.shuffle(non_icons)
+        ordered = icons + non_icons
+    else:
+        local_rng.shuffle(parsed_candidates)
+        ordered = parsed_candidates
+
+    records: list[GroundingRecord] = []
+    full_count = 0
+    seen_instr: set[str] = set()
+    stem = Path(img_filename).stem
+
+    for idx, (is_icon, el, bbox_norm) in enumerate(ordered):
+        if full_count >= max_elements_per_screen:
+            break
+
+        raw_tag = str(el.get("tag") or "").strip().lower()
+        name = _clean_aria_ui_text(el.get("name"))
+        text = _clean_aria_ui_text(el.get("text"))
+        caption = _clean_aria_ui_text(el.get("element_caption"))
+        raw_instrs = el.get("instructions") or []
+        instr_list = [
+            _clean_aria_ui_text(s)
+            for s in (raw_instrs if isinstance(raw_instrs, list) else [raw_instrs])
+            if _clean_aria_ui_text(s)
+        ]
+
+        el_type = "icon" if is_icon else _normalize_element_type(raw_tag)
+        sid = f"ariaui_{split_tag}_{stem}_{idx:03d}"
+
+        # Mix natural referring instructions (~75%), concise name/text (~15%), and concise caption (~10%)
+        roll = local_rng.random()
+        chosen = ""
+        if instr_list and roll < 0.75:
+            chosen = local_rng.choice(instr_list)
+        elif name and not _is_generic_role_string(name) and roll < 0.90:
+            chosen = deterministic_paraphrase(name, element_type=el_type, seed_key=sid)
+        elif caption and len(caption) <= 180:
+            chosen = caption
+        elif instr_list:
+            chosen = local_rng.choice(instr_list)
+        elif name and not _is_generic_role_string(name):
+            chosen = deterministic_paraphrase(name, element_type=el_type, seed_key=sid)
+        elif text and not _is_generic_role_string(text):
+            chosen = deterministic_paraphrase(text, element_type=el_type, seed_key=sid)
+
+        chosen = chosen.strip()
+        if not chosen or len(chosen) < 3 or len(chosen) > 200:
+            continue
+        low_key = chosen.lower()
+        if low_key in seen_instr:
+            continue
+        seen_instr.add(low_key)
+
+        x1, y1, x2, y2 = bbox_norm
+        rec = GroundingRecord(
+            sample_id=sid,
+            source="aria_ui_desktop",
+            split=split,
+            width=img_template.width,
+            height=img_template.height,
+            instruction=chosen,
+            raw_label=name or text or chosen,
+            bbox_norm=bbox_norm,
+            point_norm=((x1 + x2) * 0.5, (y1 + y2) * 0.5),
+            element_type=el_type,
+            app_or_domain=f"desktop_aria_{split_tag}",
+            tags=("desktop", "linux", split_tag, el_type),
+            image_sha256=img_template.image_sha256,
+            image_dhash=img_template.image_dhash,
+            image_path=img_template.image_path or img_filename,
+            image_bytes=img_template.image_bytes,
+        )
+        cleaned, _ = validate_and_clean_record(rec, config=hygiene_config)
+        if cleaned is not None:
+            records.append(cleaned)
+            full_count += 1
+            zoom_rec = _maybe_build_zoom_record(
+                native_img,
+                cleaned,
+                rng=local_rng,
+                zoom_crop_ratio=zoom_crop_ratio,
+                zoom_config=zoom_config,
+                hygiene_config=hygiene_config,
+                image_store_dir=image_store_dir,
+                image_path_base=image_path_base,
+            )
+            if zoom_rec is not None:
+                records.append(zoom_rec)
+
+    return records
+
+
+def load_aria_ui_desktop_records(
+    *,
+    splits: tuple[str, ...] = ("fix_batch2",),
+    limit: int = 30000,
+    max_elements_per_screen: int = 12,
+    prioritize_icons: bool = True,
+    max_width: int | None = 640,
+    max_height: int | None = 400,
+    zoom_crop_ratio: float = 0.0,
+    zoom_config: ZoomCropConfig | None = None,
+    image_store_dir: Path | None = None,
+    image_path_base: Path | None = None,
+    firewall: LeakageFirewall | None = None,
+    seed: int = 42,
+) -> list[GroundingRecord]:
+    """Download and stream-parse clean `Aria-UI/Aria-UI_Data` desktop splits from Hugging Face."""
+    from huggingface_hub import hf_hub_download
+
+    rng = random.Random(seed)
+    records: list[GroundingRecord] = []
+
+    for split_name in splits:
+        if len(records) >= limit:
+            break
+        if split_name not in ARIA_UI_DESKTOP_SPLITS:
+            raise ValueError(
+                f"Unsupported Aria-UI desktop split {split_name!r}. "
+                f"Supported clean splits: {sorted(ARIA_UI_DESKTOP_SPLITS)}"
+            )
+        json_file, zip_file = ARIA_UI_DESKTOP_SPLITS[split_name]
+        print(f"[aria-ui] Downloading {json_file} & {zip_file}...", flush=True)
+        json_path = hf_hub_download("Aria-UI/Aria-UI_Data", json_file, repo_type="dataset")
+        zip_path = hf_hub_download("Aria-UI/Aria-UI_Data", zip_file, repo_type="dataset")
+
+        split_count = 0
+        split_zoom = 0
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            by_name = {Path(m).name: m for m in zf.namelist() if not m.endswith("/")}
+            for entry in iter_json_array_items(json_path):
+                if len(records) >= limit:
+                    break
+                if not isinstance(entry, dict):
+                    continue
+                fname = Path(str(entry.get("img_file") or entry.get("img_filename") or "")).name
+                member = by_name.get(fname)
+                if member is None:
+                    continue
+                try:
+                    img = decode_pil_image(zf.read(member))
+                except Exception:
+                    continue
+                parsed = parse_aria_ui_desktop_entry(
+                    entry,
+                    img,
+                    split_tag=split_name,
+                    split="train",
+                    max_elements_per_screen=max_elements_per_screen,
+                    prioritize_icons=prioritize_icons,
+                    max_width=max_width,
+                    max_height=max_height,
+                    image_store_dir=image_store_dir,
+                    image_path_base=image_path_base,
+                    zoom_crop_ratio=zoom_crop_ratio,
+                    zoom_config=zoom_config,
+                    firewall=firewall,
+                    rng=rng,
+                )
+                for rec in parsed:
+                    records.append(rec)
+                    split_count += 1
+                    if "zoom_crop" in rec.tags:
+                        split_zoom += 1
+                    if split_count % 5000 == 0:
+                        print(
+                            f"  [aria-ui:{split_name}] collected {split_count} records (total={len(records)}/{limit})...",
+                            flush=True,
+                        )
+                    if len(records) >= limit:
+                        break
+
+        print(
+            f"[aria-ui] Parsed {split_count} clean `{split_name}` records ({split_zoom} zoom crops).",
+            flush=True,
+        )
+
     return records
