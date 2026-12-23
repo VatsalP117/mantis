@@ -199,7 +199,7 @@ def normalize_spoken_intent(intent: str) -> str:
     - `"click Save, no wait, Cancel"` -> `"click Cancel"` (inherits leading verb `click`)
     - `"type 'I actually like this'"` -> untouched (preserves quoted / typed payloads)
     """
-    raw = _POLITE_PREFIX_RE.sub("", (intent or "").strip()).strip().rstrip(".!?;:")
+    raw = _POLITE_PREFIX_RE.sub("", (intent or "").strip()).strip().rstrip(".!;:")
     if not raw:
         return ""
 
@@ -226,7 +226,7 @@ def normalize_spoken_intent(intent: str) -> str:
                     raw = tail
 
     raw = re.sub(r"(?:,\s*|\s+)(?:please|thanks|thank\s+you)$", "", raw, flags=re.IGNORECASE).strip()
-    return raw.rstrip(".!?;:")
+    return raw.rstrip(".!;:")
 
 # Instant (<20 ms) universal macOS & browser voice shortcuts
 _INSTANT_HOTKEY_PATTERNS: tuple[tuple[re.Pattern[str], tuple[str, ...], str], ...] = (

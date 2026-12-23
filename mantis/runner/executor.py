@@ -15,7 +15,7 @@ import threading
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Protocol
+from typing import TYPE_CHECKING, Any, Callable, Protocol
 
 from PIL import Image
 
@@ -30,7 +30,9 @@ from mantis.mlx.runtime import (
 from mantis.runner.ax_grounding import (
     AXMatchResult,
     AXMenuMatchResult,
+    LiveAXElement,
     get_focused_ax_signature,
+    get_live_ax_cache,
     invalidate_live_ax_cache,
     perform_ax_menu_press,
     resolve_live_ax_menu_target,
@@ -38,6 +40,7 @@ from mantis.runner.ax_grounding import (
     resolve_live_contextual_search_field,
     select_ax_candidate_near_point,
 )
+from mantis.runner.ax_serializer import serialize_screen_prefix
 from mantis.runner.macos_os import (
     DryRunMacOSBackend,
     LiveMacOSBackend,
@@ -47,9 +50,18 @@ from mantis.runner.macos_os import (
     save_click_overlay,
 )
 from mantis.runner.ocr_grounding import OCRMatchResult, resolve_ocr_target
-from mantis.runner.planner import ActionPlan, ActionStep, PlannerBackend, RulePlanner
+from mantis.runner.planner import (
+    ActionPlan,
+    ActionStep,
+    PlannerBackend,
+    RulePlanner,
+    normalize_spoken_intent,
+)
 from mantis.runner.profile import UserProfile
 from mantis.runner.safety import assess_step_safety, is_destructive_text
+
+if TYPE_CHECKING:
+    from mantis.mlx.router_runtime import SemanticRouterBackend
 
 ConfirmFn = Callable[[ActionStep, tuple[str, ...]], bool]
 
@@ -116,6 +128,7 @@ AXMenuResolverFn = Callable[[str], AXMenuMatchResult | None]
 AXMenuPressFn = Callable[[Any], bool]
 OCRResolverFn = Callable[[Image.Image, str, bool], OCRMatchResult | None]
 ContextualSearchResolverFn = Callable[[], AXMatchResult | None]
+AXElementsSnapshotFn = Callable[[], tuple[list[LiveAXElement], str | None]]
 AXInvalidateFn = Callable[[bool], None]
 AXStateFn = Callable[[], Any]
 CursorPosFn = Callable[[], tuple[float, float] | None]
@@ -167,6 +180,10 @@ class MantisEverydayRunner:
         pointer: VisualPointerEngine,
         *,
         planner: PlannerBackend | None = None,
+        router: SemanticRouterBackend | None = None,
+        route_threshold: float = 0.80,
+        decide_threshold: float = 0.85,
+        ax_elements_fn: AXElementsSnapshotFn | None = None,
         profile: UserProfile | None = None,
         os_backend: MacOSBackend | None = None,
         allow_sensitive_apps: bool = False,
@@ -193,6 +210,12 @@ class MantisEverydayRunner:
     ) -> None:
         self.pointer = pointer
         self.planner: PlannerBackend = planner or RulePlanner()
+        self.router: SemanticRouterBackend | None = router
+        self.route_threshold = float(route_threshold)
+        self.decide_threshold = float(decide_threshold)
+        self.ax_elements_fn: AXElementsSnapshotFn = ax_elements_fn or (
+            lambda: get_live_ax_cache().get_elements()[:2]
+        )
         self.profile: UserProfile = profile or UserProfile()
         self.os_backend: MacOSBackend = os_backend or LiveMacOSBackend()
         self.allow_sensitive_apps = allow_sensitive_apps
@@ -289,7 +312,17 @@ class MantisEverydayRunner:
         confirm_fn: ConfirmFn | None = None,
         abort_event: threading.Event | None = None,
     ) -> TaskExecutionReport:
-        """Plan via System 2 and execute via OS Primitives + System 1."""
+        """Plan via deterministic fast-path + optional semantic closed-loop router, then execute."""
+        if self.router is not None:
+            return self.run_closed_loop(
+                intent,
+                dry_run=dry_run,
+                window_only=window_only,
+                static_image=static_image,
+                overlay_dir=Path(overlay_dir) if overlay_dir else None,
+                confirm_fn=confirm_fn,
+                abort_event=abort_event,
+            )
         plan = self.planner.plan(intent, profile=self.profile)
         return self.execute_plan(
             plan,
@@ -299,6 +332,518 @@ class MantisEverydayRunner:
             overlay_dir=Path(overlay_dir) if overlay_dir else None,
             confirm_fn=confirm_fn,
             abort_event=abort_event,
+        )
+
+    def run_closed_loop(
+        self,
+        intent: str,
+        *,
+        dry_run: bool = True,
+        window_only: bool = False,
+        static_image: Image.Image | None = None,
+        overlay_dir: Path | None = None,
+        confirm_fn: ConfirmFn | None = None,
+        abort_event: threading.Event | None = None,
+        max_steps: int = 8,
+        settle_s: float = 0.16,
+    ) -> TaskExecutionReport:
+        """Phase 10 closed-loop execution: fast rules -> observe -> 1-token route/decide -> act -> settle.
+
+        Falls back seamlessly to Closed-Menu AX -> Vision OCR -> Mantis v3 MLX visual pointer
+        whenever the AX router returns `none` or an explicit click target is not in the AX tree.
+        """
+        t_all0 = time.perf_counter()
+        normalized = normalize_spoken_intent(intent)
+        if not normalized:
+            raise ValueError("Intent must be non-empty")
+
+        # Tier 0 fast-path: deterministic instant rules (<1 ms, zero model calls!)
+        rule_plan = self.planner.plan(normalized, profile=self.profile)
+        instant_tags = (
+            "browser:",
+            "os:",
+            "quick_action:",
+            "private_form_fill",
+            "slack_quick_switcher",
+            "system_settings_toggle",
+            "open_app_only",
+            "contextual_search",
+        )
+        if self.router is None or rule_plan.notes.startswith(instant_tags):
+            return self.execute_plan(
+                rule_plan,
+                dry_run=dry_run,
+                window_only=window_only,
+                static_image=static_image,
+                overlay_dir=overlay_dir,
+                confirm_fn=confirm_fn,
+                abort_event=abort_event,
+            )
+
+        active_abort = abort_event if abort_event is not None else self.abort_event
+        if dry_run:
+            if isinstance(self.os_backend, DryRunMacOSBackend):
+                backend: MacOSBackend = self.os_backend
+                if static_image is not None:
+                    backend.static_image = static_image
+            else:
+                backend = DryRunMacOSBackend(
+                    static_image=static_image,
+                    capture_delegate=self.os_backend if static_image is None else None,
+                )
+        else:
+            backend = self.os_backend
+
+        is_compound = bool(
+            __import__("re").search(r"\b(?:then|and\s+then|and)\b", normalized, flags=__import__("re").IGNORECASE)
+        )
+        explicit_click_cmd = bool(
+            __import__("re").match(r"^(?:click|tap|press|hit|select)\b", normalized, flags=__import__("re").IGNORECASE)
+        )
+
+        logs: list[StepExecutionLog] = []
+        done_history: list[str] = []
+        last_action_sig: tuple[str, str] | None = None
+        last_synthetic_pt: tuple[float, float] | None = None
+        live_cursor_fn = self.cursor_pos_fn or (
+            None if (dry_run or not isinstance(backend, LiveMacOSBackend)) else _default_macos_cursor_pos
+        )
+        status_ok = "dry_run" if dry_run else "ok"
+        succeeded = True
+
+        for step_idx in range(max(1, int(max_steps))):
+            t_step0 = time.perf_counter()
+            if self._is_aborted(active_abort):
+                logs.append(
+                    StepExecutionLog(
+                        index=step_idx,
+                        kind="router",
+                        status="aborted",
+                        duration_ms=round((time.perf_counter() - t_step0) * 1000.0, 2),
+                        detail="Esc instant-abort triggered; stopped closed loop cleanly",
+                    )
+                )
+                succeeded = False
+                break
+
+            if step_idx > 0 and last_synthetic_pt is not None and live_cursor_fn is not None:
+                cur_pt = live_cursor_fn()
+                if cur_pt is not None:
+                    moved = math.hypot(
+                        cur_pt[0] - last_synthetic_pt[0], cur_pt[1] - last_synthetic_pt[1]
+                    )
+                    if moved > self.takeover_threshold_pt:
+                        logs.append(
+                            StepExecutionLog(
+                                index=step_idx,
+                                kind="router",
+                                status="aborted",
+                                duration_ms=round((time.perf_counter() - t_step0) * 1000.0, 2),
+                                detail=f"Human takeover detected (cursor moved {moved:.0f}pt); yielded control",
+                            )
+                        )
+                        succeeded = False
+                        break
+
+            # 1. Observe live screen (AX elements + frontmost app)
+            elements, ax_app = self.ax_elements_fn()
+            front_app = ax_app or backend.get_frontmost_app() or "macOS App"
+
+            # Enforce sensitive-app guardrail before acting
+            dummy_step = ActionStep(kind="click", target=normalized)
+            app_safety = assess_step_safety(
+                dummy_step,
+                frontmost_app=front_app,
+                allow_sensitive_apps=self.allow_sensitive_apps,
+            )
+            if not app_safety.allowed:
+                logs.append(
+                    StepExecutionLog(
+                        index=step_idx,
+                        kind="router",
+                        status="blocked",
+                        duration_ms=round((time.perf_counter() - t_step0) * 1000.0, 2),
+                        detail="; ".join(app_safety.reasons),
+                    )
+                )
+                succeeded = False
+                break
+
+            # 2. Single-pass 1-token semantic Route decision (reusing screen prefix cache!)
+            screen = serialize_screen_prefix(front_app, elements, query=normalized)
+            r_dec = self.router.route(
+                normalized,
+                front_app,
+                elements,
+                history=done_history,
+                screen=screen,
+                route_threshold=self.route_threshold,
+            )
+
+            # 3. Dispatch route
+            if r_dec.route == "answer":
+                ans_text, ans_ms = self.router.answer(
+                    normalized, front_app, elements, screen=screen
+                )
+                dur = round((time.perf_counter() - t_step0) * 1000.0, 2)
+                logs.append(
+                    StepExecutionLog(
+                        index=step_idx,
+                        kind="answer",
+                        status=status_ok,
+                        duration_ms=dur,
+                        detail=ans_text or "(no answer)",
+                        confidence=r_dec.confidence,
+                        grounding_source="router:answer",
+                        timings_ms={**r_dec.timings_ms, "answer_ms": ans_ms, "total_ms": dur},
+                    )
+                )
+                break
+
+            if r_dec.route == "ask":
+                dur = round((time.perf_counter() - t_step0) * 1000.0, 2)
+                why = "low router confidence" if r_dec.abstained else "ambiguous target on screen"
+                logs.append(
+                    StepExecutionLog(
+                        index=step_idx,
+                        kind="ask",
+                        status="needs_clarification",
+                        duration_ms=dur,
+                        detail=f"Clarification needed ({why}, p={r_dec.confidence:.2f})",
+                        confidence=r_dec.confidence,
+                        grounding_source="router:ask",
+                        timings_ms={**r_dec.timings_ms, "total_ms": dur},
+                    )
+                )
+                succeeded = False
+                break
+
+            if r_dec.route == "decline" and not explicit_click_cmd:
+                dur = round((time.perf_counter() - t_step0) * 1000.0, 2)
+                logs.append(
+                    StepExecutionLog(
+                        index=step_idx,
+                        kind="decline",
+                        status="declined",
+                        duration_ms=dur,
+                        detail=f"Declined: {normalized!r} is not available in {front_app}",
+                        confidence=r_dec.confidence,
+                        grounding_source="router:decline",
+                        timings_ms={**r_dec.timings_ms, "total_ms": dur},
+                    )
+                )
+                succeeded = False
+                break
+
+            if r_dec.route == "open":
+                app_arg, _ = self.router.extract_argument(
+                    normalized, "open", front_app, elements, screen=screen
+                )
+                app_target = app_arg.strip() or front_app
+                sig = ("open", app_target.lower())
+                if sig == last_action_sig:
+                    break
+                last_action_sig = sig
+                step = ActionStep(kind="open_app", app=app_target)
+                step_log = self._run_one_step(
+                    idx=step_idx,
+                    step=step,
+                    backend=backend,
+                    dry_run=dry_run,
+                    window_only=window_only,
+                    has_static_image=(static_image is not None),
+                    overlay_dir=overlay_dir,
+                    explicit_overlay_path=None,
+                    active_abort=active_abort,
+                    confirm_fn=confirm_fn,
+                )
+                logs.append(step_log)
+                done_history.append(f"opened {app_target}")
+                if not is_compound or step_log.status not in ("ok", "dry_run"):
+                    succeeded = step_log.status in ("ok", "dry_run")
+                    break
+
+            elif r_dec.route == "press":
+                key_arg, _ = self.router.extract_argument(
+                    normalized, "press", front_app, elements, screen=screen
+                )
+                keys = tuple(
+                    k.strip().lower()
+                    for k in __import__("re").split(r"[+\s]+", key_arg.strip())
+                    if k.strip()
+                ) or ("enter",)
+                sig = ("press", "+".join(keys))
+                if sig == last_action_sig:
+                    break
+                last_action_sig = sig
+                step = ActionStep(kind="hotkey", keys=keys)
+                safety = assess_step_safety(
+                    step, frontmost_app=front_app, allow_sensitive_apps=self.allow_sensitive_apps
+                )
+                if safety.requires_confirmation:
+                    approved = confirm_fn(step, safety.reasons) if confirm_fn is not None else dry_run
+                    if not approved:
+                        logs.append(
+                            StepExecutionLog(
+                                index=step_idx,
+                                kind="hotkey",
+                                status="denied",
+                                duration_ms=round((time.perf_counter() - t_step0) * 1000.0, 2),
+                                detail=f"User declined hotkey: {'+'.join(keys)}",
+                            )
+                        )
+                        succeeded = False
+                        break
+                step_log = self._run_one_step(
+                    idx=step_idx,
+                    step=step,
+                    backend=backend,
+                    dry_run=dry_run,
+                    window_only=window_only,
+                    has_static_image=(static_image is not None),
+                    overlay_dir=overlay_dir,
+                    explicit_overlay_path=None,
+                    active_abort=active_abort,
+                    confirm_fn=confirm_fn,
+                )
+                logs.append(step_log)
+                done_history.append(f"pressed {'+'.join(keys)}")
+                if not is_compound or step_log.status not in ("ok", "dry_run"):
+                    succeeded = step_log.status in ("ok", "dry_run")
+                    break
+
+            elif r_dec.route == "scroll":
+                dir_arg, _ = self.router.extract_argument(
+                    normalized, "scroll", front_app, elements, screen=screen
+                )
+                dy = 8 if "up" in dir_arg.lower() else -8
+                step = ActionStep(kind="scroll", scroll_dy=dy)
+                step_log = self._run_one_step(
+                    idx=step_idx,
+                    step=step,
+                    backend=backend,
+                    dry_run=dry_run,
+                    window_only=window_only,
+                    has_static_image=(static_image is not None),
+                    overlay_dir=overlay_dir,
+                    explicit_overlay_path=None,
+                    active_abort=active_abort,
+                    confirm_fn=confirm_fn,
+                )
+                logs.append(step_log)
+                done_history.append(f"scrolled {'up' if dy > 0 else 'down'}")
+                if not is_compound or step_log.status not in ("ok", "dry_run"):
+                    succeeded = step_log.status in ("ok", "dry_run")
+                    break
+
+            elif r_dec.route == "type":
+                d_dec = self.router.decide(
+                    normalized,
+                    front_app,
+                    elements,
+                    history=done_history,
+                    screen=screen,
+                    decide_threshold=self.decide_threshold,
+                )
+                text_arg, _ = self.router.extract_argument(
+                    normalized, "type", front_app, elements, screen=screen
+                )
+                sig = ("type", f"{d_dec.element_id}:{text_arg}")
+                if sig == last_action_sig:
+                    break
+                last_action_sig = sig
+
+                click_pt: tuple[float, float] | None = None
+                if d_dec.element is not None and d_dec.element.frame_pt is not None:
+                    ex, ey, ew, eh = d_dec.element.frame_pt
+                    cx, cy = round(ex + ew * 0.5, 2), round(ey + eh * 0.5, 2)
+                    backend.click_at(cx, cy, button="left", clicks=1)
+                    click_pt = (cx, cy)
+                    last_synthetic_pt = click_pt
+                    if not dry_run:
+                        self._sleep_interruptible(0.08, active_abort)
+                    backend.press_hotkey(["cmd", "a"])
+                backend.type_text(text_arg)
+                if __import__("re").match(r"^(?:search|find|look\s+up)\b", normalized, flags=__import__("re").IGNORECASE):
+                    backend.press_hotkey(["enter"])
+                if not dry_run:
+                    try:
+                        self.ax_invalidate_fn(False)
+                    except Exception:
+                        pass
+                dur = round((time.perf_counter() - t_step0) * 1000.0, 2)
+                logs.append(
+                    StepExecutionLog(
+                        index=step_idx,
+                        kind="type",
+                        status=status_ok,
+                        duration_ms=dur,
+                        detail=f"type {self.profile.mask_text(text_arg)!r} [router:decide:{d_dec.element_id}]",
+                        click_xy_pt=click_pt,
+                        confidence=d_dec.confidence,
+                        grounding_source=f"router:decide:{d_dec.element_id}",
+                        timings_ms={**r_dec.timings_ms, "decide_ms": d_dec.timings_ms.get("total_ms", 0.0), "total_ms": dur},
+                    )
+                )
+                done_history.append(f"typed {text_arg!r}")
+                if not is_compound:
+                    break
+
+            else:
+                # Route == "click" (or explicit click override on AX-missing icon/canvas element!)
+                d_dec = self.router.decide(
+                    normalized,
+                    front_app,
+                    elements,
+                    history=done_history,
+                    screen=screen,
+                    decide_threshold=self.decide_threshold,
+                )
+                if d_dec.element is not None and d_dec.element.frame_pt is not None:
+                    ex, ey, ew, eh = d_dec.element.frame_pt
+                    cx, cy = round(ex + ew * 0.5, 2), round(ey + eh * 0.5, 2)
+                    sig = ("click", f"{d_dec.element_id}:{d_dec.element.label}")
+                    if sig == last_action_sig:
+                        break
+                    last_action_sig = sig
+
+                    # Destructive confirmation check on both user intent AND chosen AX label!
+                    click_step = ActionStep(kind="click", target=d_dec.element.label or normalized)
+                    safety = assess_step_safety(
+                        click_step,
+                        frontmost_app=front_app,
+                        allow_sensitive_apps=self.allow_sensitive_apps,
+                    )
+                    needs_confirm = safety.requires_confirmation or is_destructive_text(normalized)
+                    if needs_confirm:
+                        if confirm_fn is not None and self.on_destructive_preview_callback is not None:
+                            try:
+                                self.on_destructive_preview_callback(
+                                    cx, cy, d_dec.element.label or normalized, f"router:decide:{d_dec.element_id}"
+                                )
+                            except Exception:
+                                pass
+                        try:
+                            reasons = safety.reasons or (f"Potentially irreversible click: {d_dec.element.label!r}",)
+                            approved = confirm_fn(click_step, reasons) if confirm_fn is not None else dry_run
+                        finally:
+                            if self.on_destructive_preview_clear_callback is not None:
+                                try:
+                                    self.on_destructive_preview_clear_callback()
+                                except Exception:
+                                    pass
+                        if not approved:
+                            logs.append(
+                                StepExecutionLog(
+                                    index=step_idx,
+                                    kind="click",
+                                    status="denied",
+                                    duration_ms=round((time.perf_counter() - t_step0) * 1000.0, 2),
+                                    detail=f"User declined destructive click: {d_dec.element.label!r}",
+                                    click_xy_pt=(cx, cy),
+                                    confidence=d_dec.confidence,
+                                    grounding_source=f"router:decide:{d_dec.element_id}",
+                                )
+                            )
+                            succeeded = False
+                            break
+
+                    backend.click_at(cx, cy, button="left", clicks=1)
+                    last_synthetic_pt = (cx, cy)
+                    if self.on_click_callback is not None:
+                        try:
+                            self.on_click_callback(cx, cy, f"router:decide:{d_dec.element_id}")
+                        except Exception:
+                            pass
+                    if not dry_run:
+                        try:
+                            self.ax_invalidate_fn(False)
+                        except Exception:
+                            pass
+                    dur = round((time.perf_counter() - t_step0) * 1000.0, 2)
+                    logs.append(
+                        StepExecutionLog(
+                            index=step_idx,
+                            kind="click",
+                            status=status_ok,
+                            duration_ms=dur,
+                            detail=(
+                                f"click {d_dec.element.label or normalized!r} "
+                                f"[router:decide:{d_dec.element_id}] @ pt=({cx:.1f}, {cy:.1f})"
+                            ),
+                            click_xy_pt=(cx, cy),
+                            confidence=d_dec.confidence,
+                            grounding_source=f"router:decide:{d_dec.element_id}",
+                            timings_ms={
+                                **r_dec.timings_ms,
+                                "decide_ms": d_dec.timings_ms.get("total_ms", 0.0),
+                                "total_ms": dur,
+                            },
+                        )
+                    )
+                    done_history.append(f"clicked {d_dec.element.label or normalized}")
+                    if not is_compound:
+                        break
+                else:
+                    # AX Decide returned `none` -> seamless fallback to Closed-Menu -> Vision OCR -> Mantis v3 MLX!
+                    fallback_step = ActionStep(kind="click", target=normalized)
+                    safety = assess_step_safety(
+                        fallback_step,
+                        frontmost_app=front_app,
+                        allow_sensitive_apps=self.allow_sensitive_apps,
+                    )
+                    if safety.requires_confirmation:
+                        approved = confirm_fn(fallback_step, safety.reasons) if confirm_fn is not None else dry_run
+                        if not approved:
+                            logs.append(
+                                StepExecutionLog(
+                                    index=step_idx,
+                                    kind="click",
+                                    status="denied",
+                                    duration_ms=round((time.perf_counter() - t_step0) * 1000.0, 2),
+                                    detail=f"User declined visual fallback click: {normalized!r}",
+                                )
+                            )
+                            succeeded = False
+                            break
+                    step_log = self._run_one_step(
+                        idx=step_idx,
+                        step=fallback_step,
+                        backend=backend,
+                        dry_run=dry_run,
+                        window_only=window_only,
+                        has_static_image=(static_image is not None),
+                        overlay_dir=overlay_dir,
+                        explicit_overlay_path=None,
+                        is_destructive=safety.requires_confirmation,
+                        active_abort=active_abort,
+                        confirm_fn=confirm_fn,
+                    )
+                    logs.append(step_log)
+                    if step_log.click_xy_pt is not None:
+                        last_synthetic_pt = step_log.click_xy_pt
+                    done_history.append(f"visual-clicked {normalized}")
+                    if not is_compound or step_log.status not in ("ok", "dry_run"):
+                        succeeded = step_log.status in ("ok", "dry_run")
+                        break
+
+            # Wait briefly for UI to settle before next closed-loop observation
+            if not dry_run and settle_s > 0:
+                if self._sleep_interruptible(settle_s, active_abort):
+                    succeeded = False
+                    break
+
+        total_ms = round((time.perf_counter() - t_all0) * 1000.0, 2)
+        return TaskExecutionReport(
+            intent=normalized,
+            dry_run=dry_run,
+            planner_backend="semantic_closed_loop",
+            planning_ms=round(
+                sum(s.timings_ms.get("suffix_ms", 0.0) for s in logs), 2
+            ),
+            total_ms=total_ms,
+            succeeded=succeeded,
+            steps=tuple(logs),
         )
 
     def execute_plan(
@@ -333,7 +878,9 @@ class MantisEverydayRunner:
         logs: list[StepExecutionLog] = []
         succeeded = True
         last_synthetic_pt: tuple[float, float] | None = None
-        live_cursor_fn = self.cursor_pos_fn or (None if dry_run else _default_macos_cursor_pos)
+        live_cursor_fn = self.cursor_pos_fn or (
+            None if (dry_run or not isinstance(backend, LiveMacOSBackend)) else _default_macos_cursor_pos
+        )
         is_static_dry_run = (static_image is not None) or (
             isinstance(backend, DryRunMacOSBackend) and backend.static_image is not None
         )
