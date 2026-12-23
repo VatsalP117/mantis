@@ -1,0 +1,67 @@
+{
+  "bundle": "artifacts/phase10/mantis-router-qwen3.5-0.8b-4bit",
+  "eval_jsonl": "data/phase10_router/eval_uipad_test.jsonl",
+  "memory": {
+    "weights_active_gb": 0.424,
+    "active_mlx_gb": 0.521,
+    "peak_mlx_gb": 1.35,
+    "rss_gb": 0.824
+  },
+  "load_time_s": 0.708,
+  "router_acc": 97.93,
+  "router_n": 434,
+  "router_by_class": {
+    "answer": {
+      "acc": 99.4,
+      "hits": 165,
+      "n": 166
+    },
+    "ask": {
+      "acc": 90.0,
+      "hits": 18,
+      "n": 20
+    },
+    "click": {
+      "acc": 99.3,
+      "hits": 142,
+      "n": 143
+    },
+    "decline": {
+      "acc": 95.9,
+      "hits": 47,
+      "n": 49
+    },
+    "open": {
+      "acc": 100.0,
+      "hits": 14,
+      "n": 14
+    },
+    "press": {
+      "acc": 83.3,
+      "hits": 10,
+      "n": 12
+    },
+    "scroll": {
+      "acc": 100.0,
+      "hits": 13,
+      "n": 13
+    },
+    "type": {
+      "acc": 94.1,
+      "hits": 16,
+      "n": 17
+    }
+  },
+  "decide_acc": 96.17,
+  "decide_n": 209,
+  "decide_none_acc": 97.96,
+  "decide_none_n": 49,
+  "verify_acc": 100.0,
+  "verify_n": 161,
+  "answer_exact_acc": 33.73,
+  "answer_n": 166,
+  "latency_fresh_screen_p50_ms": 348.79,
+  "latency_fresh_screen_p95_ms": 634.49,
+  "latency_cached_suffix_p50_ms": 80.02,
+  "latency_cached_suffix_p95_ms": 86.18
+}

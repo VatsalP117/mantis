@@ -28,6 +28,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from mantis.mlx.router_runtime import MantisMLXRouter
 from mantis.mlx.runtime import MantisMLXPointer
 from mantis.runner.ax_grounding import get_live_ax_cache
 from mantis.runner.cli import _resolve_default_bundle
@@ -77,10 +78,12 @@ class SpeculativePrewarmCoordinator:
         mlx_lock: threading.RLock | None = None,
         capture_fn: Any | None = None,
         ax_prewarm_fn: Any | None = None,
+        router_fn: Any | None = None,
     ) -> None:
         self.mlx_lock: threading.RLock = mlx_lock if mlx_lock is not None else threading.RLock()
         self._capture_fn = capture_fn
         self._ax_prewarm_fn = ax_prewarm_fn
+        self._router_fn = router_fn
         self._state_lock = threading.Lock()
         self._generation: int = 0
         self._in_flight: bool = False
@@ -147,7 +150,7 @@ class SpeculativePrewarmCoordinator:
             if img is None or self._is_stale(gen, is_busy_fn):
                 return
 
-            # 3. Speculatively prefill Mantis visual + LLM static KV-prefix under shared MLX lock
+            # 3. Speculatively prefill Mantis visual + LLM static KV-prefix (and router AX prefix)
             with self.mlx_lock:
                 if self._is_stale(gen, is_busy_fn):
                     return
@@ -156,6 +159,11 @@ class SpeculativePrewarmCoordinator:
                 self.last_prewarm_ms = float(res.timings_ms.get("total_ms", 0.0))
                 self.last_already_warm = bool(res.already_warm)
                 self.last_error = None
+                router = self._router_fn() if self._router_fn is not None else None
+                if router is not None and not self._is_stale(gen, is_busy_fn):
+                    els, app_name, _, _ = get_live_ax_cache().get_elements()
+                    if app_name:
+                        router.prewarm_screen(app_name, els)
         except Exception as exc:
             self.last_error = f"{type(exc).__name__}: {exc}"
         finally:
@@ -292,6 +300,7 @@ def run_menubar_app(
             self._user_set_dry_run: bool = False
 
             self.pointer: MantisMLXPointer | None = None
+            self.router: MantisMLXRouter | None = None
             self.transcriber: LocalMLXTranscriber | None = None
             self.runner: MantisEverydayRunner | None = None
             self.recorder = MicRecorder()
@@ -315,6 +324,7 @@ def run_menubar_app(
                 mlx_lock=self._mlx_lock,
                 capture_fn=lambda: self._os_backend.capture(window_only=False),
                 ax_prewarm_fn=lambda: get_live_ax_cache().prewarm_frontmost(include_menus=False),
+                router_fn=lambda: self.router,
             )
 
             self._status_item = None
@@ -898,13 +908,28 @@ def run_menubar_app(
                 self.transcriber = transcriber
                 self.stt_ready = True
 
-                # 2. Load Mantis 6-bit visual pointer (~0.82 GB) sharing MLX lock with Whisper
+                # 2. Load Mantis 6-bit visual pointer (~0.82 GB) + optional Phase 10 4-bit semantic AX router (~0.45 GB)
                 pointer = MantisMLXPointer(self.bundle_dir, mlx_lock=self._mlx_lock)
                 pointer.warmup()
+                router: MantisMLXRouter | None = None
+                default_router_dir = (
+                    Path(__file__).resolve().parent.parent.parent
+                    / "artifacts"
+                    / "phase10"
+                    / "mantis-router-qwen3.5-0.8b-4bit"
+                )
+                if (default_router_dir / "mantis_router_manifest.json").is_file():
+                    try:
+                        router = MantisMLXRouter(default_router_dir, mlx_lock=self._mlx_lock)
+                        router.warmup()
+                    except Exception:
+                        router = None
+                self.router = router
                 profile = UserProfile.load(self.profile_path)
                 runner = MantisEverydayRunner(
                     pointer=pointer,
                     planner=RulePlanner(),
+                    router=router,
                     profile=profile,
                     os_backend=self._os_backend,
                     abort_event=self._abort_event,
