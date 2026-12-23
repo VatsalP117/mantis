@@ -29,10 +29,12 @@ from pathlib import Path
 from typing import Any
 
 from mantis.mlx.runtime import MantisMLXPointer
+from mantis.runner.ax_grounding import get_live_ax_cache
 from mantis.runner.cli import _resolve_default_bundle
 from mantis.runner.executor import MantisEverydayRunner
 from mantis.runner.hotkey_tap import GlobalHotkeyTap, KEYCODE_RIGHT_OPTION
 from mantis.runner.macos_os import (
+    LiveMacOSBackend,
     check_macos_permissions,
     open_macos_privacy_pane,
     request_macos_permissions,
@@ -42,6 +44,123 @@ from mantis.runner.profile import DEFAULT_PROFILE_PATH, UserProfile
 from mantis.runner.voice import DEFAULT_STT_MODEL, LocalMLXTranscriber, MicRecorder
 
 TRACE_LOG_PATH = Path("/tmp/mantis_voice_trace.log")
+
+
+def apply_screenshot_exclusion(panel: Any, appkit_mod: Any | None = None) -> bool:
+    """Set `NSWindowSharingNone` so macOS Quartz/ScreenCaptureKit automatically excludes our panel.
+
+    Eliminates the old 50 ms hide-and-sleep hack before screen capture and keeps
+    speculative prefill completely clean while the floating pill is visible.
+    """
+    if panel is None or not hasattr(panel, "setSharingType_"):
+        return False
+    sharing_none = 0
+    if appkit_mod is not None:
+        sharing_none = int(getattr(appkit_mod, "NSWindowSharingNone", 0))
+    try:
+        panel.setSharingType_(sharing_none)
+        return True
+    except Exception:
+        return False
+
+
+class SpeculativePrewarmCoordinator:
+    """Runs speculative AX warm-up + Quartz capture + Mantis KV-prefix prefill while user speaks.
+
+    Serializes Metal GPU access through a shared `mlx_lock` so background visual prefill
+    never races with Whisper STT or Mantis suffix execution if the user releases quickly.
+    """
+
+    def __init__(
+        self,
+        *,
+        mlx_lock: threading.RLock | None = None,
+        capture_fn: Any | None = None,
+        ax_prewarm_fn: Any | None = None,
+    ) -> None:
+        self.mlx_lock: threading.RLock = mlx_lock if mlx_lock is not None else threading.RLock()
+        self._capture_fn = capture_fn
+        self._ax_prewarm_fn = ax_prewarm_fn
+        self._state_lock = threading.Lock()
+        self._generation: int = 0
+        self._in_flight: bool = False
+        self.runs: int = 0
+        self.skipped: int = 0
+        self.last_prewarm_ms: float = 0.0
+        self.last_ax_prewarm_ms: float = 0.0
+        self.last_already_warm: bool = False
+        self.last_error: str | None = None
+
+    def cancel_pending(self) -> None:
+        with self._state_lock:
+            self._generation += 1
+
+    def trigger(
+        self,
+        pointer: Any | None,
+        *,
+        is_busy_fn: Any | None = None,
+        async_run: bool = True,
+    ) -> int:
+        """Start a speculative prewarm pass if idle; returns generation token."""
+        with self._state_lock:
+            self._generation += 1
+            gen = self._generation
+            if pointer is None or self._in_flight or (is_busy_fn is not None and is_busy_fn()):
+                self.skipped += 1
+                return gen
+            self._in_flight = True
+
+        if async_run:
+            threading.Thread(
+                target=self._run_bg,
+                args=(gen, pointer, is_busy_fn),
+                name="mantis-speculative-prewarm",
+                daemon=True,
+            ).start()
+        else:
+            self._run_bg(gen, pointer, is_busy_fn)
+        return gen
+
+    def _is_stale(self, gen: int, is_busy_fn: Any | None) -> bool:
+        with self._state_lock:
+            if gen != self._generation:
+                return True
+        return bool(is_busy_fn is not None and is_busy_fn())
+
+    def _run_bg(self, gen: int, pointer: Any, is_busy_fn: Any | None) -> None:
+        try:
+            # 1. Warm live AX tree cache on CPU while mic is recording (~0 ms if observer cache hit)
+            if self._ax_prewarm_fn is not None and not self._is_stale(gen, is_busy_fn):
+                t_ax0 = time.perf_counter()
+                try:
+                    self._ax_prewarm_fn()
+                except Exception:
+                    pass
+                self.last_ax_prewarm_ms = round((time.perf_counter() - t_ax0) * 1000.0, 2)
+
+            if self._is_stale(gen, is_busy_fn) or self._capture_fn is None:
+                return
+
+            # 2. Zero-disk Quartz screen capture (~8-10 ms, panel excluded via NSWindowSharingNone)
+            img, _region = self._capture_fn()
+            if img is None or self._is_stale(gen, is_busy_fn):
+                return
+
+            # 3. Speculatively prefill Mantis visual + LLM static KV-prefix under shared MLX lock
+            with self.mlx_lock:
+                if self._is_stale(gen, is_busy_fn):
+                    return
+                res = pointer.prewarm_frame(img)
+                self.runs += 1
+                self.last_prewarm_ms = float(res.timings_ms.get("total_ms", 0.0))
+                self.last_already_warm = bool(res.already_warm)
+                self.last_error = None
+        except Exception as exc:
+            self.last_error = f"{type(exc).__name__}: {exc}"
+        finally:
+            with self._state_lock:
+                self._in_flight = False
 
 
 def compute_reticle_geometry(
@@ -190,6 +309,13 @@ def run_menubar_app(
             self._confirm_result: bool = False
             self._pending_confirm: dict[str, Any] | None = None
             self._abort_event = threading.Event()
+            self._mlx_lock = threading.RLock()
+            self._os_backend = LiveMacOSBackend()
+            self._prewarm = SpeculativePrewarmCoordinator(
+                mlx_lock=self._mlx_lock,
+                capture_fn=lambda: self._os_backend.capture(window_only=False),
+                ax_prewarm_fn=lambda: get_live_ax_cache().prewarm_frontmost(include_menus=False),
+            )
 
             self._status_item = None
             self._status_menu_item = None
@@ -398,6 +524,7 @@ def run_menubar_app(
             pill.setIgnoresMouseEvents_(True)
             pill.setHidesOnDeactivate_(False)
             pill.setLevel_(AppKit.NSStatusWindowLevel)
+            apply_screenshot_exclusion(pill, AppKit)
             # Visible over all apps & fullscreen Spaces WITHOUT conflicting MoveToActiveSpace
             pill.setCollectionBehavior_(
                 AppKit.NSWindowCollectionBehaviorCanJoinAllSpaces
@@ -475,6 +602,7 @@ def run_menubar_app(
             panel.setIgnoresMouseEvents_(True)
             panel.setHidesOnDeactivate_(False)
             panel.setLevel_(AppKit.NSStatusWindowLevel)
+            apply_screenshot_exclusion(panel, AppKit)
             panel.setCollectionBehavior_(
                 AppKit.NSWindowCollectionBehaviorCanJoinAllSpaces
                 | AppKit.NSWindowCollectionBehaviorFullScreenAuxiliary
@@ -628,6 +756,7 @@ def run_menubar_app(
             panel.setBackgroundColor_(AppKit.NSColor.clearColor())
             panel.setHasShadow_(True)
             panel.setLevel_(AppKit.NSFloatingWindowLevel)
+            apply_screenshot_exclusion(panel, AppKit)
             panel.setCollectionBehavior_(
                 AppKit.NSWindowCollectionBehaviorCanJoinAllSpaces
                 | AppKit.NSWindowCollectionBehaviorFullScreenAuxiliary
@@ -769,14 +898,15 @@ def run_menubar_app(
                 self.transcriber = transcriber
                 self.stt_ready = True
 
-                # 2. Load Mantis 6-bit visual pointer (~0.82 GB)
-                pointer = MantisMLXPointer(self.bundle_dir)
+                # 2. Load Mantis 6-bit visual pointer (~0.82 GB) sharing MLX lock with Whisper
+                pointer = MantisMLXPointer(self.bundle_dir, mlx_lock=self._mlx_lock)
                 pointer.warmup()
                 profile = UserProfile.load(self.profile_path)
                 runner = MantisEverydayRunner(
                     pointer=pointer,
                     planner=RulePlanner(),
                     profile=profile,
+                    os_backend=self._os_backend,
                     abort_event=self._abort_event,
                     on_click_callback=lambda x_pt, y_pt, src: (
                         self.performSelectorOnMainThread_withObject_waitUntilDone_(
@@ -842,6 +972,9 @@ def run_menubar_app(
                 self.recorder.start()
                 self._start_meter_timer()
                 self._show_pill("Listening...", dot_color="green", show_bars=True, auto_hide_s=None)
+                # Speculatively warm AX tree + Quartz capture + Mantis KV-prefix while speaking
+                if self.pointer_ready and self.pointer is not None:
+                    self._prewarm.trigger(self.pointer, is_busy_fn=lambda: self.busy)
             except Exception as exc:
                 self._stop_meter_timer()
                 self.last_status = f"Mic error: {type(exc).__name__}: {exc}"
@@ -852,6 +985,7 @@ def run_menubar_app(
 
         def handleVoiceCancel_(self, _sender: Any) -> None:
             _trace("voice_cancel")
+            self._prewarm.cancel_pending()
             self._stop_meter_timer()
             if self.recorder.is_recording:
                 self.recorder.stop()
@@ -874,7 +1008,8 @@ def run_menubar_app(
             assert self.transcriber is not None
             try:
                 t_all0 = time.perf_counter()
-                tr = self.transcriber.transcribe(audio)
+                with self._mlx_lock:
+                    tr = self.transcriber.transcribe(audio)
                 _trace(
                     f"transcribe dur={tr.audio_duration_s}s rms={tr.rms} "
                     f"zero={tr.zero_signal} filtered={tr.filtered_as_silence} "
@@ -943,6 +1078,8 @@ def run_menubar_app(
             AppKit.NSApp.activateIgnoringOtherApps_(True)
             self._text_pill.makeKeyAndOrderFront_(None)
             self._text_pill.makeFirstResponder_(self._text_field)
+            if self.pointer_ready and self.pointer is not None and not self.busy:
+                self._prewarm.trigger(self.pointer, is_busy_fn=lambda: self.busy)
 
         def hideTextPill_(self, _sender: Any) -> None:
             if self._text_pill is not None:
@@ -1000,16 +1137,7 @@ def run_menubar_app(
             else:
                 dry_run = not self.live_mode
                 confirm_cb = self._confirm_on_main_thread if not dry_run else None
-                # Hide bottom pill before visual screenshot steps so it never covers bottom buttons
-                preview_plan = RulePlanner().plan(cmd)
-                if cmd.lower().startswith("click:") or any(
-                    s.kind in ("click", "fill_field") for s in preview_plan.steps
-                ):
-                    self.performSelectorOnMainThread_withObject_waitUntilDone_(
-                        "hideVoicePill:", None, True
-                    )
-                    time.sleep(0.05)
-
+                # Panels use NSWindowSharingNone, so Quartz screenshots exclude them with 0 ms sleep!
                 if cmd.lower().startswith("click:"):
                     target = cmd.split(":", 1)[1].strip()
                     overlay = self.overlay_dir / "last_click.png" if dry_run else None

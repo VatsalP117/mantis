@@ -29,8 +29,13 @@ from mantis.mlx.runtime import (
 )
 from mantis.runner.ax_grounding import (
     AXMatchResult,
+    AXMenuMatchResult,
     get_focused_ax_signature,
+    invalidate_live_ax_cache,
+    perform_ax_menu_press,
+    resolve_live_ax_menu_target,
     resolve_live_ax_target,
+    resolve_live_contextual_search_field,
     select_ax_candidate_near_point,
 )
 from mantis.runner.macos_os import (
@@ -41,9 +46,10 @@ from mantis.runner.macos_os import (
     norm_to_screen_pt,
     save_click_overlay,
 )
+from mantis.runner.ocr_grounding import OCRMatchResult, resolve_ocr_target
 from mantis.runner.planner import ActionPlan, ActionStep, PlannerBackend, RulePlanner
 from mantis.runner.profile import UserProfile
-from mantis.runner.safety import assess_step_safety
+from mantis.runner.safety import assess_step_safety, is_destructive_text
 
 ConfirmFn = Callable[[ActionStep, tuple[str, ...]], bool]
 
@@ -106,6 +112,11 @@ class TaskExecutionReport:
 
 
 AXResolverFn = Callable[[str, bool], AXMatchResult | None]
+AXMenuResolverFn = Callable[[str], AXMenuMatchResult | None]
+AXMenuPressFn = Callable[[Any], bool]
+OCRResolverFn = Callable[[Image.Image, str, bool], OCRMatchResult | None]
+ContextualSearchResolverFn = Callable[[], AXMatchResult | None]
+AXInvalidateFn = Callable[[bool], None]
 AXStateFn = Callable[[], Any]
 CursorPosFn = Callable[[], tuple[float, float] | None]
 ClickReticleCallback = Callable[[float, float, str], None]
@@ -161,6 +172,13 @@ class MantisEverydayRunner:
         allow_sensitive_apps: bool = False,
         use_ax_grounding: bool = True,
         ax_resolver: AXResolverFn | None = None,
+        use_closed_menus: bool = True,
+        menu_resolver: AXMenuResolverFn | None = None,
+        menu_press_fn: AXMenuPressFn | None = None,
+        use_ocr_grounding: bool = True,
+        ocr_resolver: OCRResolverFn | None = None,
+        contextual_search_resolver: ContextualSearchResolverFn | None = None,
+        ax_invalidate_fn: AXInvalidateFn | None = None,
         ax_state_fn: AXStateFn | None = None,
         cursor_pos_fn: CursorPosFn | None = None,
         takeover_threshold_pt: float = 45.0,
@@ -181,6 +199,26 @@ class MantisEverydayRunner:
         self.use_ax_grounding = use_ax_grounding
         self.ax_resolver: AXResolverFn = ax_resolver or (
             lambda target, prefer_input: resolve_live_ax_target(target, prefer_input=prefer_input)
+        )
+        self.use_closed_menus = bool(use_closed_menus)
+        self._explicit_menu_resolver = menu_resolver is not None
+        self.menu_resolver: AXMenuResolverFn = menu_resolver or (
+            lambda target: resolve_live_ax_menu_target(target)
+        )
+        self.menu_press_fn: AXMenuPressFn = menu_press_fn or perform_ax_menu_press
+        self.use_ocr_grounding = bool(use_ocr_grounding)
+        self._explicit_ocr_resolver = ocr_resolver is not None
+        self.ocr_resolver: OCRResolverFn = ocr_resolver or (
+            lambda img, target, prefer_input: resolve_ocr_target(
+                img, target, prefer_input=prefer_input
+            )
+        )
+        self._explicit_search_resolver = contextual_search_resolver is not None
+        self.contextual_search_resolver: ContextualSearchResolverFn = (
+            contextual_search_resolver or resolve_live_contextual_search_field
+        )
+        self.ax_invalidate_fn: AXInvalidateFn = ax_invalidate_fn or (
+            lambda include_menus: invalidate_live_ax_cache(include_menus=include_menus)
         )
         self.ax_state_fn: AXStateFn | None = ax_state_fn
         self.cursor_pos_fn: CursorPosFn | None = cursor_pos_fn
@@ -438,6 +476,7 @@ class MantisEverydayRunner:
                 is_destructive=safety.requires_confirmation,
                 pregrounded=pregrounded,
                 active_abort=active_abort,
+                confirm_fn=confirm_fn,
             )
             logs.append(step_log)
             if step_log.click_xy_pt is not None and step_log.status in ("ok", "dry_run"):
@@ -464,15 +503,18 @@ class MantisEverydayRunner:
         backend: MacOSBackend,
         window_only: bool,
         is_static_dry_run: bool,
+        pre_ax_checked: bool = False,
+        pre_ax_match: AXMatchResult | None = None,
+        pre_ax_ms: float = 0.0,
     ) -> _GroundedTarget:
         target = step.target or ""
         prefer_input = bool(step.prefer_input or step.kind == "fill_field")
         capture_ms = 0.0
-        ground_ms = 0.0
+        ground_ms = float(pre_ax_ms)
 
-        # Layer 1.5: Try live macOS Accessibility tree first (~30-60 ms, exact boxes)
-        ax_match: AXMatchResult | None = None
-        if self.use_ax_grounding and not is_static_dry_run:
+        # Layer 1.5: Try live macOS Accessibility tree first (~30-60 ms cold, <1 ms observer-cached)
+        ax_match: AXMatchResult | None = pre_ax_match
+        if not pre_ax_checked and self.use_ax_grounding and not is_static_dry_run:
             t_ax0 = time.perf_counter()
             ax_match = self.ax_resolver(target, prefer_input)
             ground_ms += (time.perf_counter() - t_ax0) * 1000.0
@@ -533,11 +575,38 @@ class MantisEverydayRunner:
                 ground_ms=ground_ms,
             )
 
-        # Layer 2: Mantis v2 6-bit MLX visual pointer (~245 ms fresh / ~13-45 ms cached)
+        # Layer 2 capture (shared by Layer 1.75 Vision OCR bridge and Layer 2 Mantis MLX)
         t_c0 = time.perf_counter()
         img, region = backend.capture(window_only=window_only)
         capture_ms += (time.perf_counter() - t_c0) * 1000.0
 
+        # Layer 1.75: Native Apple Vision OCR bridge (~7-15 ms warm) for unambiguous text targets
+        should_use_ocr = (
+            self.use_ocr_grounding
+            and not prefer_input
+            and (self._explicit_ocr_resolver or not is_static_dry_run)
+        )
+        if should_use_ocr:
+            t_ocr0 = time.perf_counter()
+            ocr_match = self.ocr_resolver(img, target, prefer_input)
+            ground_ms += (time.perf_counter() - t_ocr0) * 1000.0
+            if ocr_match is not None and not ocr_match.ambiguous:
+                ox_pt, oy_pt = norm_to_screen_pt(ocr_match.x_norm, ocr_match.y_norm, region)
+                return _GroundedTarget(
+                    x_pt=ox_pt,
+                    y_pt=oy_pt,
+                    click_xy_norm=(ocr_match.x_norm, ocr_match.y_norm),
+                    confidence=ocr_match.confidence,
+                    grounding_source=f"vision_ocr:{ocr_match.strategy}",
+                    used_coarse_to_fine=False,
+                    captured_image=img,
+                    captured_region=region,
+                    pred=None,
+                    capture_ms=capture_ms,
+                    ground_ms=ground_ms,
+                )
+
+        # Layer 2: Mantis v3 6-bit MLX visual pointer (~254 ms fresh / ~15.5 ms cached)
         t_g0 = time.perf_counter()
         pred = self.pointer.predict(
             img,
@@ -603,14 +672,23 @@ class MantisEverydayRunner:
         is_destructive: bool = False,
         pregrounded: _GroundedTarget | None = None,
         active_abort: threading.Event | None = None,
+        confirm_fn: ConfirmFn | None = None,
     ) -> StepExecutionLog:
         t0 = time.perf_counter()
         status = "dry_run" if dry_run else "ok"
+
+        def _after_live_mutation(*, include_menus: bool = False) -> None:
+            if not dry_run:
+                try:
+                    self.ax_invalidate_fn(include_menus)
+                except Exception:
+                    pass
 
         try:
             if step.kind == "open_app":
                 assert step.app is not None
                 backend.open_app(step.app)
+                _after_live_mutation(include_menus=True)
                 return StepExecutionLog(
                     index=idx,
                     kind=step.kind,
@@ -621,6 +699,7 @@ class MantisEverydayRunner:
 
             if step.kind == "hotkey":
                 backend.press_hotkey(step.keys)
+                _after_live_mutation(include_menus=False)
                 return StepExecutionLog(
                     index=idx,
                     kind=step.kind,
@@ -632,6 +711,7 @@ class MantisEverydayRunner:
             if step.kind == "type":
                 text = step.text or ""
                 backend.type_text(text)
+                _after_live_mutation(include_menus=False)
                 return StepExecutionLog(
                     index=idx,
                     kind=step.kind,
@@ -640,8 +720,86 @@ class MantisEverydayRunner:
                     detail=f"type {self.profile.mask_text(text)!r}",
                 )
 
+            if step.kind == "contextual_search":
+                query = (step.text or "").strip()
+                is_static_dry_run = has_static_image or (
+                    isinstance(backend, DryRunMacOSBackend) and backend.static_image is not None
+                )
+                search_match: AXMatchResult | None = None
+                ground_ms = 0.0
+                if self.use_ax_grounding and (self._explicit_search_resolver or not is_static_dry_run):
+                    t_s0 = time.perf_counter()
+                    search_match = self.contextual_search_resolver()
+                    ground_ms = (time.perf_counter() - t_s0) * 1000.0
+
+                if search_match is not None:
+                    backend.click_at(search_match.x_pt, search_match.y_pt, button="left", clicks=1)
+                    if self.on_click_callback is not None:
+                        try:
+                            self.on_click_callback(
+                                search_match.x_pt,
+                                search_match.y_pt,
+                                f"ax:{search_match.strategy}",
+                            )
+                        except Exception:
+                            pass
+                    if not dry_run:
+                        if self._sleep_interruptible(0.08, active_abort):
+                            return StepExecutionLog(
+                                index=idx,
+                                kind=step.kind,
+                                status="aborted",
+                                duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                                detail="Esc instant-abort triggered during contextual search",
+                            )
+                    backend.press_hotkey(["cmd", "a"])
+                    backend.type_text(query)
+                    backend.press_hotkey(["enter"])
+                    _after_live_mutation(include_menus=False)
+                    dur = round((time.perf_counter() - t0) * 1000.0, 2)
+                    return StepExecutionLog(
+                        index=idx,
+                        kind=step.kind,
+                        status=status,
+                        duration_ms=dur,
+                        detail=(
+                            f"contextual_search {query!r} in "
+                            f"{search_match.element.label or search_match.element.role!r}"
+                        ),
+                        click_xy_pt=(search_match.x_pt, search_match.y_pt),
+                        confidence=search_match.confidence,
+                        grounding_source=f"ax:{search_match.strategy}",
+                        timings_ms={"ground_ms": round(ground_ms, 2), "total_ms": dur},
+                    )
+
+                # Fallback: no search field on current page/app -> open new browser search tab
+                backend.press_hotkey(["cmd", "t"])
+                if not dry_run:
+                    if self._sleep_interruptible(0.12, active_abort):
+                        return StepExecutionLog(
+                            index=idx,
+                            kind=step.kind,
+                            status="aborted",
+                            duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                            detail="Esc instant-abort triggered during web search fallback",
+                        )
+                backend.type_text(query)
+                backend.press_hotkey(["enter"])
+                _after_live_mutation(include_menus=False)
+                dur = round((time.perf_counter() - t0) * 1000.0, 2)
+                return StepExecutionLog(
+                    index=idx,
+                    kind=step.kind,
+                    status=status,
+                    duration_ms=dur,
+                    detail=f"web_search_fallback {query!r}",
+                    grounding_source="os:web_search_fallback",
+                    timings_ms={"ground_ms": round(ground_ms, 2), "total_ms": dur},
+                )
+
             if step.kind == "scroll":
                 backend.scroll(step.scroll_dy)
+                _after_live_mutation(include_menus=False)
                 return StepExecutionLog(
                     index=idx,
                     kind=step.kind,
@@ -688,11 +846,82 @@ class MantisEverydayRunner:
                     isinstance(backend, DryRunMacOSBackend) and backend.static_image is not None
                 )
 
+                # Phase 9: Try closed-menu AXMenuBar press when visible AX misses on simple left clicks
+                can_try_closed_menu = (
+                    step.kind == "click"
+                    and pregrounded is None
+                    and not step.prefer_input
+                    and step.button == "left"
+                    and step.clicks == 1
+                    and self.use_closed_menus
+                    and (self._explicit_menu_resolver or not is_static_dry_run)
+                )
+                pre_ax_checked = False
+                pre_ax_match: AXMatchResult | None = None
+                pre_ax_ms = 0.0
+                if can_try_closed_menu:
+                    # Only invoke closed menu if no direct visible AX match exists first
+                    if self.use_ax_grounding and not is_static_dry_run:
+                        t_ax0 = time.perf_counter()
+                        pre_ax_match = self.ax_resolver(target, False)
+                        pre_ax_ms = (time.perf_counter() - t_ax0) * 1000.0
+                        pre_ax_checked = True
+                    if pre_ax_match is None:
+                        t_m0 = time.perf_counter()
+                        menu_match = self.menu_resolver(target)
+                        menu_ground_ms = (time.perf_counter() - t_m0) * 1000.0
+                        if menu_match is not None and not menu_match.ambiguous:
+                            if is_destructive_text(menu_match.item.title) and not is_destructive:
+                                approved = (
+                                    confirm_fn(
+                                        step,
+                                        (
+                                            f"Destructive menu item detected: "
+                                            f"{' > '.join(menu_match.item.path)!r}",
+                                        ),
+                                    )
+                                    if confirm_fn is not None
+                                    else dry_run
+                                )
+                                if not approved:
+                                    dur = round((time.perf_counter() - t0) * 1000.0, 2)
+                                    return StepExecutionLog(
+                                        index=idx,
+                                        kind=step.kind,
+                                        status="denied",
+                                        duration_ms=dur,
+                                        detail=(
+                                            f"User declined destructive menu item: "
+                                            f"{' > '.join(menu_match.item.path)!r}"
+                                        ),
+                                        confidence=menu_match.confidence,
+                                        grounding_source=f"ax_menu:{menu_match.strategy}",
+                                        timings_ms={"ground_ms": round(menu_ground_ms, 2), "total_ms": dur},
+                                    )
+                            pressed_ok = True if dry_run else bool(self.menu_press_fn(menu_match.item.ax_ref))
+                            if pressed_ok:
+                                _after_live_mutation(include_menus=False)
+                                dur = round((time.perf_counter() - t0) * 1000.0, 2)
+                                menu_path_str = " > ".join(menu_match.item.path) or menu_match.item.title
+                                return StepExecutionLog(
+                                    index=idx,
+                                    kind=step.kind,
+                                    status=status,
+                                    duration_ms=dur,
+                                    detail=f"menu_press {menu_path_str!r} [ax_menu:{menu_match.strategy}]",
+                                    confidence=menu_match.confidence,
+                                    grounding_source=f"ax_menu:{menu_match.strategy}",
+                                    timings_ms={"ground_ms": round(menu_ground_ms, 2), "total_ms": dur},
+                                )
+
                 grounded = pregrounded or self._ground_target(
                     step=step,
                     backend=backend,
                     window_only=window_only,
                     is_static_dry_run=is_static_dry_run,
+                    pre_ax_checked=pre_ax_checked,
+                    pre_ax_match=pre_ax_match,
+                    pre_ax_ms=pre_ax_ms,
                 )
                 x_pt, y_pt = grounded.x_pt, grounded.y_pt
                 click_xy_norm = grounded.click_xy_norm
@@ -747,6 +976,7 @@ class MantisEverydayRunner:
                 t_clk0 = time.perf_counter()
                 backend.click_at(x_pt, y_pt, button=step.button, clicks=step.clicks)
                 click_inject_ms += (time.perf_counter() - t_clk0) * 1000.0
+                _after_live_mutation(include_menus=False)
                 if self.on_click_callback is not None:
                     try:
                         self.on_click_callback(x_pt, y_pt, grounding_source)
@@ -784,7 +1014,7 @@ class MantisEverydayRunner:
 
                     if not verified and self.pointer is not None and not self._is_aborted(active_abort):
                         retry_mode: CoarseToFineConfig | CoarseToFineMode | None = None
-                        if grounding_source.startswith("ax"):
+                        if grounding_source.startswith(("ax", "vision_ocr")):
                             retry_mode = step.coarse_to_fine
                             retry_source = "fallback:mlx_visual"
                         elif not used_ctf:

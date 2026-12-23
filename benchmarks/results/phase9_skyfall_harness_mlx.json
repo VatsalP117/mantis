@@ -1,0 +1,137 @@
+{
+  "bundle": "artifacts/phase8/mantis-v3-qwen3.5-0.8b-6bit",
+  "runs": 10,
+  "speculative_prewarm": {
+    "fresh_pointer_ms": {
+      "n": 10,
+      "p50_ms": 262.58,
+      "p95_ms": 270.4,
+      "min_ms": 258.89,
+      "max_ms": 270.4
+    },
+    "prewarm_frame_cost_ms": {
+      "n": 10,
+      "p50_ms": 245.93,
+      "p95_ms": 248.1,
+      "min_ms": 241.94,
+      "max_ms": 248.1
+    },
+    "prewarm_noop_ms": {
+      "n": 10,
+      "p50_ms": 2.38,
+      "p95_ms": 3.8,
+      "min_ms": 1.37,
+      "max_ms": 3.8
+    },
+    "post_prewarm_pointer_ms": {
+      "n": 10,
+      "p50_ms": 19.52,
+      "p95_ms": 21.41,
+      "min_ms": 19.13,
+      "max_ms": 21.41
+    },
+    "coord_drift_mean_px": 0.0,
+    "coord_drift_max_px": 0.0,
+    "memory": {
+      "weights_active_gb": 0.816,
+      "active_mlx_gb": 0.84,
+      "peak_mlx_gb": 1.306,
+      "rss_gb": 1.485
+    }
+  },
+  "live_voice_e2e_projection": {
+    "whisper_stt_ms": {
+      "n": 5,
+      "p50_ms": 63.3,
+      "p95_ms": 64.1,
+      "min_ms": 62.2,
+      "max_ms": 64.1
+    },
+    "quartz_capture_ms": {
+      "n": 5,
+      "p50_ms": 20.44,
+      "p95_ms": 24.09,
+      "min_ms": 15.92,
+      "max_ms": 24.09
+    },
+    "live_cold_quartz_plus_mantis_ms": {
+      "n": 5,
+      "p50_ms": 286.05,
+      "p95_ms": 296.51,
+      "min_ms": 276.32,
+      "max_ms": 296.51
+    },
+    "live_prewarmed_quartz_plus_mantis_ms": {
+      "n": 5,
+      "p50_ms": 41.2,
+      "p95_ms": 46.17,
+      "min_ms": 35.99,
+      "max_ms": 46.17
+    },
+    "baseline_post_release_e2e_p50_ms": 399.35,
+    "phase9_post_release_e2e_p50_ms": 104.5,
+    "speedup_x": 3.82
+  },
+  "ax_observer_cache": {
+    "frontmost_app": "Antigravity",
+    "elements_count": 83,
+    "elements_cold_ms": {
+      "n": 5,
+      "p50_ms": 188.26,
+      "p95_ms": 252.11,
+      "min_ms": 187.28,
+      "max_ms": 252.11
+    },
+    "elements_cached_ms": {
+      "n": 30,
+      "p50_ms": 0.1,
+      "p95_ms": 0.17,
+      "min_ms": 0.09,
+      "max_ms": 0.23
+    },
+    "menus_count": 85,
+    "menus_cold_ms": {
+      "n": 3,
+      "p50_ms": 9.23,
+      "p95_ms": 80.5,
+      "min_ms": 7.92,
+      "max_ms": 80.5
+    },
+    "menus_cached_ms": {
+      "n": 18,
+      "p50_ms": 0.0,
+      "p95_ms": 0.01,
+      "min_ms": 0.0,
+      "max_ms": 0.02
+    }
+  },
+  "apple_vision_ocr": {
+    "synthetic_1280x800_warm_ms": {
+      "n": 10,
+      "p50_ms": 8.29,
+      "p95_ms": 12.67,
+      "min_ms": 7.49,
+      "max_ms": 12.67
+    },
+    "synthetic_cached_resolve_ms": {
+      "n": 4,
+      "p50_ms": 0.45,
+      "p95_ms": 0.63,
+      "min_ms": 0.44,
+      "max_ms": 0.63
+    },
+    "synthetic_accuracy": "4/4",
+    "live_retina_image_size": [
+      2940,
+      1912
+    ],
+    "live_retina_boxes_count": 2,
+    "live_retina_warm_ms": {
+      "n": 5,
+      "p50_ms": 28.45,
+      "p95_ms": 33.14,
+      "min_ms": 27.42,
+      "max_ms": 33.14
+    }
+  }
+}

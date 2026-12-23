@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -69,6 +70,19 @@ class PointerClickResult:
 
 
 @dataclass(frozen=True)
+class PrewarmResult:
+    """Output of a speculative `MantisMLXPointer.prewarm_frame()` call."""
+
+    already_warm: bool
+    vision_cache_hit: bool
+    prefix_cache_hit: bool
+    num_visual_tokens: int
+    visual_grid: tuple[int, int]
+    frame_diff_ratio: float | None = None
+    timings_ms: dict[str, float] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
 class FrameSignature:
     """Lightweight (<0.3 ms) masked subsampled frame representation for fuzzy screen matching.
 
@@ -87,18 +101,27 @@ def compute_frame_signature(
     image: Image.Image,
     *,
     grid_hw: tuple[int, int] | None = None,
-    subsample_stride: int = 4,
+    subsample_stride: int | None = None,
+    target_thumb_width: int = 160,
     menu_bar_mask_fraction: float = 0.045,
 ) -> FrameSignature:
-    """Compute a fast (<0.3 ms) masked thumbnail signature of a resized RGB frame."""
+    """Compute a fast (~0.2–1.5 ms) masked thumbnail signature directly from an RGB frame.
+
+    When `subsample_stride` is omitted, chooses an adaptive stride (~160 px wide thumb)
+    so even 2940×1912 Retina frames fingerprint in ~1.4 ms without paying a ~19 ms
+    LANCZOS resize before checking the static-screen KV-prefix cache.
+    """
     rgb = image if image.mode == "RGB" else image.convert("RGB")
     w, h = rgb.size
     arr = np.asarray(rgb, dtype=np.uint8)
     mask_frac = max(0.0, min(0.25, float(menu_bar_mask_fraction)))
     top_rows = int(round(h * mask_frac)) if mask_frac > 0.0 else 0
-    if top_rows >= h - subsample_stride:
+    if subsample_stride is None:
+        stride = max(1, w // max(1, int(target_thumb_width)))
+    else:
+        stride = max(1, int(subsample_stride))
+    if top_rows >= h - stride:
         top_rows = 0
-    stride = max(1, int(subsample_stride))
     thumb = np.ascontiguousarray(arr[top_rows::stride, ::stride, :])
     resolved_grid = grid_hw if grid_hw is not None else (max(1, h // 32), max(1, w // 32))
     return FrameSignature(
@@ -425,6 +448,23 @@ class _Qwen35NumpyProcessor:
         self._static_prefix_cache[grid_hw] = prefix_ids
         return prefix_ids
 
+    def encode_prefix_only(self, image: Image.Image) -> dict[str, Any]:
+        """Encode image + static prompt prefix without requiring an instruction (for speculative prewarm)."""
+        img_out = self.image_processor(images=image, return_tensors="np")
+        pv = img_out["pixel_values"]
+        thw = img_out["image_grid_thw"]
+        gh = int(thw[0, 1]) // self.merge_size
+        gw = int(thw[0, 2]) // self.merge_size
+        prefix_ids = self.compute_static_prefix_ids((gh, gw))
+        vis_positions = np.where(prefix_ids[0] == self.image_token_id)[0].astype(np.int32)
+        return {
+            "prefix_ids": prefix_ids,
+            "pixel_values": pv,
+            "image_grid_thw": thw.astype(np.int32),
+            "vis_positions": vis_positions,
+            "grid_hw": (gh, gw),
+        }
+
     def encode(self, image: Image.Image, instruction: str) -> dict[str, Any]:
         img_out = self.image_processor(images=image, return_tensors="np")
         pv = img_out["pixel_values"]
@@ -490,11 +530,14 @@ class MantisMLXPointer:
         fuzzy_max_diff_fraction: float = 0.005,
         fuzzy_menu_bar_mask_fraction: float = 0.045,
         fuzzy_pixel_delta_threshold: int = 12,
+        mlx_lock: threading.RLock | None = None,
     ) -> None:
         import mlx.core as mx
         from mlx_vlm.utils import load_model
 
         from mantis.mlx.pointer_head import load_pointer_head_mlx
+
+        self._mlx_lock: threading.RLock = mlx_lock if mlx_lock is not None else threading.RLock()
 
         self.bundle_dir = Path(bundle_dir)
         if not self.bundle_dir.is_dir():
@@ -642,6 +685,174 @@ class MantisMLXPointer:
         mx.eval(query_hidden)
         return query_hidden
 
+    def _prefill_prefix_entry(
+        self,
+        *,
+        prefix_ids_np: np.ndarray,
+        pixel_values: Any,
+        image_grid_thw: Any,
+        vis_idx: Any,
+        grid_hw: tuple[int, int],
+        sig: FrameSignature,
+        cached_vis_features: Any | None,
+    ) -> tuple[_LLMPrefixCacheEntry, float, float]:
+        """Run vision encoder (if needed) + LLM static prefix prefill and store cache snapshot."""
+        import mlx.core as mx
+
+        prefix_ids = mx.array(prefix_ids_np)
+        prefix_mask = mx.ones_like(prefix_ids)
+        if cached_vis_features is not None:
+            emb_features = self.model.get_input_embeddings(
+                prefix_ids,
+                pixel_values,
+                image_grid_thw=image_grid_thw,
+                mask=prefix_mask,
+                cached_image_features=cached_vis_features,
+            )
+        else:
+            self._frame_seq += 1
+            vis_key = f"{grid_hw[0]}x{grid_hw[1]}:f{self._frame_seq}"
+            emb_features = self.model.get_input_embeddings(
+                prefix_ids,
+                pixel_values,
+                image_grid_thw=image_grid_thw,
+                mask=prefix_mask,
+                vision_cache=self._vision_cache,
+                _image_key=vis_key,
+            )
+            fresh_vis = self._vision_cache.get(vis_key)
+            if fresh_vis is not None:
+                self._vision_cache.put(vis_key, fresh_vis, signature=sig)
+        emb_dict = emb_features.to_dict()
+        mx.eval(*[v for v in emb_dict.values() if isinstance(v, mx.array)])
+        t_vis = time.perf_counter()
+
+        cache = self.model.language_model.make_cache()
+        lm_pref = self.model.language_model(
+            prefix_ids,
+            mask=prefix_mask,
+            cache=cache,
+            pixel_values=pixel_values,
+            image_grid_thw=image_grid_thw,
+            return_hidden=True,
+            skip_logits=True,
+            **emb_dict,
+        )
+        visual_hidden = mx.take(lm_pref.hidden_states[-1][0], vis_idx, axis=0)
+        snapshots = [c.prefix_cache_snapshot() for c in cache]
+        next_pos_id = int(emb_features.position_ids.max().item()) + 1
+        mx.eval(visual_hidden, *_collect_cache_arrays(snapshots))
+        t_pref = time.perf_counter()
+
+        self._frame_seq += 1
+        entry = _LLMPrefixCacheEntry(
+            key=f"{grid_hw[0]}x{grid_hw[1]}:p{self._frame_seq}",
+            signature=sig,
+            grid_hw=grid_hw,
+            prefix_ids=tuple(int(x) for x in prefix_ids_np[0].tolist()),
+            visual_hidden=visual_hidden,
+            cache_snapshots=snapshots,
+            next_pos_id=next_pos_id,
+        )
+        self._prefix_cache.put(entry)
+        return entry, t_vis, t_pref
+
+    def prewarm_frame(self, image: Image.Image) -> PrewarmResult:
+        """Speculatively prefill visual + LLM static prefix while the user is still speaking.
+
+        On subsequent `predict()` against the same (or <=0.5% changed) screen, Mantis skips
+        vision and prefix prefill completely and executes only the ~15 ms instruction suffix.
+        Thread-safe via `self._mlx_lock` so Metal GPU ops never race with Whisper STT.
+        """
+        import mlx.core as mx
+
+        with self._mlx_lock:
+            t0 = time.perf_counter()
+            rgb = image if image.mode == "RGB" else image.convert("RGB")
+            sig = compute_frame_signature(
+                rgb, menu_bar_mask_fraction=self.fuzzy_menu_bar_mask_fraction
+            )
+            if self.enable_prefix_cache and self._prefix_cache.maxsize > 0:
+                existing = self._prefix_cache.match(sig)
+                if existing is not None:
+                    entry, diff_ratio = existing
+                    t_done = time.perf_counter()
+                    return PrewarmResult(
+                        already_warm=True,
+                        vision_cache_hit=True,
+                        prefix_cache_hit=True,
+                        num_visual_tokens=entry.grid_hw[0] * entry.grid_hw[1],
+                        visual_grid=entry.grid_hw,
+                        frame_diff_ratio=round(diff_ratio, 6),
+                        timings_ms={
+                            "resize_ms": 0.0,
+                            "fuzzy_diff_ms": round((t_done - t0) * 1000.0, 2),
+                            "preprocess_ms": 0.0,
+                            "vision_ms": 0.0,
+                            "llm_prefill_ms": 0.0,
+                            "total_ms": round((t_done - t0) * 1000.0, 2),
+                        },
+                    )
+            t_fuzzy = time.perf_counter()
+
+            resized = resize_image_for_mantis(
+                rgb, max_width=self.max_width, max_height=self.max_height, stride=32
+            )
+            t_resize = time.perf_counter()
+
+            if not (
+                self.enable_prefix_cache
+                and self._prefix_cache.maxsize > 0
+                and hasattr(self.model.language_model, "make_cache")
+            ):
+                t_done = time.perf_counter()
+                return PrewarmResult(
+                    already_warm=False,
+                    vision_cache_hit=False,
+                    prefix_cache_hit=False,
+                    num_visual_tokens=sig.grid_hw[0] * sig.grid_hw[1],
+                    visual_grid=sig.grid_hw,
+                    timings_ms={"total_ms": round((t_done - t0) * 1000.0, 2)},
+                )
+
+            enc = self.processor.encode_prefix_only(resized)
+            grid_hw: tuple[int, int] = enc["grid_hw"]
+            pixel_values = mx.array(enc["pixel_values"])
+            image_grid_thw = mx.array(enc["image_grid_thw"])
+            vis_idx = mx.array(enc["vis_positions"])
+            t_pre = time.perf_counter()
+
+            vis_match = self._vision_cache.match_signature(sig)
+            vision_cache_hit = vis_match is not None
+            matched_diff = vis_match[2] if vis_match is not None else None
+            cached_vis = vis_match[1] if vis_match is not None else None
+
+            entry, t_vis, t_pref = self._prefill_prefix_entry(
+                prefix_ids_np=enc["prefix_ids"],
+                pixel_values=pixel_values,
+                image_grid_thw=image_grid_thw,
+                vis_idx=vis_idx,
+                grid_hw=grid_hw,
+                sig=sig,
+                cached_vis_features=cached_vis,
+            )
+            return PrewarmResult(
+                already_warm=False,
+                vision_cache_hit=vision_cache_hit,
+                prefix_cache_hit=False,
+                num_visual_tokens=entry.grid_hw[0] * entry.grid_hw[1],
+                visual_grid=entry.grid_hw,
+                frame_diff_ratio=round(matched_diff, 6) if matched_diff is not None else None,
+                timings_ms={
+                    "resize_ms": round((t_resize - t_fuzzy) * 1000.0, 2),
+                    "fuzzy_diff_ms": round((t_fuzzy - t0) * 1000.0, 2),
+                    "preprocess_ms": round((t_pre - t_resize) * 1000.0, 2),
+                    "vision_ms": round((t_vis - t_pre) * 1000.0, 2),
+                    "llm_prefill_ms": round((t_pref - t_vis) * 1000.0, 2),
+                    "total_ms": round((t_pref - t0) * 1000.0, 2),
+                },
+            )
+
     def _run_single_stage(
         self,
         image: Image.Image,
@@ -656,14 +867,10 @@ class MantisMLXPointer:
         import mlx.core as mx
 
         t0 = time.perf_counter()
-        resized = resize_image_for_mantis(
-            image, max_width=max_width, max_height=max_height, stride=32
-        )
-        t_resize = time.perf_counter()
-
-        # Fast (<0.3 ms) masked/perceptual frame signature (skip top menu-bar clock on full screens)
+        # Check masked perceptual signature directly on input frame BEFORE LANCZOS resize
+        # so Retina prefix-cache hits skip the ~19 ms resize completely!
         mask_frac = 0.0 if is_zoom_crop else self.fuzzy_menu_bar_mask_fraction
-        sig = compute_frame_signature(resized, menu_bar_mask_fraction=mask_frac)
+        sig = compute_frame_signature(image, menu_bar_mask_fraction=mask_frac)
         prefix_match = (
             self._prefix_cache.match(sig)
             if (self.enable_prefix_cache and self._prefix_cache.maxsize > 0 and not is_zoom_crop)
@@ -694,8 +901,8 @@ class MantisMLXPointer:
                 )
                 t_ptr = time.perf_counter()
                 timings = {
-                    "resize_ms": round((t_resize - t0) * 1000.0, 2),
-                    "fuzzy_diff_ms": round((t_fuzzy - t_resize) * 1000.0, 2),
+                    "resize_ms": 0.0,
+                    "fuzzy_diff_ms": round((t_fuzzy - t0) * 1000.0, 2),
                     "preprocess_ms": round((t_pre - t_fuzzy) * 1000.0, 2),
                     "vision_ms": 0.0,
                     "llm_prefill_ms": round((t_llm - t_vis) * 1000.0, 2),
@@ -714,17 +921,14 @@ class MantisMLXPointer:
                 }
                 return xy, timings, meta
 
-        # Cache miss path: run image processor + vision encoder (checking fuzzy vision cache too)
+        # Cache miss path: resize with full LANCZOS quality and run image processor + vision encoder
+        resized = resize_image_for_mantis(
+            image, max_width=max_width, max_height=max_height, stride=32
+        )
+        t_resize = time.perf_counter()
         enc = self.processor.encode(resized, instruction)
         full_ids_np = enc["input_ids"]
         grid_hw: tuple[int, int] = enc["grid_hw"]
-        if sig.grid_hw != grid_hw:
-            sig = FrameSignature(
-                size=sig.size,
-                grid_hw=grid_hw,
-                thumb=sig.thumb,
-                top_mask_rows=sig.top_mask_rows,
-            )
         pixel_values = mx.array(enc["pixel_values"])
         image_grid_thw = mx.array(enc["image_grid_thw"])
         vis_idx = mx.array(enc["vis_positions"])
@@ -756,63 +960,17 @@ class MantisMLXPointer:
 
         if prefix_ids_np is not None:
             prefix_len = int(prefix_ids_np.shape[1])
-            prefix_ids = mx.array(prefix_ids_np)
-            prefix_mask = mx.ones_like(prefix_ids)
-            if cached_vis_features is not None:
-                emb_features = self.model.get_input_embeddings(
-                    prefix_ids,
-                    pixel_values,
-                    image_grid_thw=image_grid_thw,
-                    mask=prefix_mask,
-                    cached_image_features=cached_vis_features,
-                )
-            else:
-                self._frame_seq += 1
-                vis_key = f"{grid_hw[0]}x{grid_hw[1]}:f{self._frame_seq}"
-                emb_features = self.model.get_input_embeddings(
-                    prefix_ids,
-                    pixel_values,
-                    image_grid_thw=image_grid_thw,
-                    mask=prefix_mask,
-                    vision_cache=self._vision_cache,
-                    _image_key=vis_key,
-                )
-                # Attach fuzzy FrameSignature to the freshly cached vision tensor
-                fresh_vis = self._vision_cache.get(vis_key)
-                if fresh_vis is not None:
-                    self._vision_cache.put(vis_key, fresh_vis, signature=sig)
-            emb_dict = emb_features.to_dict()
-            mx.eval(*[v for v in emb_dict.values() if isinstance(v, mx.array)])
-            t_vis = time.perf_counter()
-
             # 1) Prefill static prefix (`[system + visual tokens + static prompt prefix]`) into cache
-            cache = self.model.language_model.make_cache()
-            lm_pref = self.model.language_model(
-                prefix_ids,
-                mask=prefix_mask,
-                cache=cache,
+            entry, t_vis, _t_pref = self._prefill_prefix_entry(
+                prefix_ids_np=prefix_ids_np,
                 pixel_values=pixel_values,
                 image_grid_thw=image_grid_thw,
-                return_hidden=True,
-                skip_logits=True,
-                **emb_dict,
-            )
-            visual_hidden = mx.take(lm_pref.hidden_states[-1][0], vis_idx, axis=0)
-            snapshots = [c.prefix_cache_snapshot() for c in cache]
-            next_pos_id = int(emb_features.position_ids.max().item()) + 1
-            mx.eval(visual_hidden, *_collect_cache_arrays(snapshots))
-
-            self._frame_seq += 1
-            entry = _LLMPrefixCacheEntry(
-                key=f"{grid_hw[0]}x{grid_hw[1]}:p{self._frame_seq}",
-                signature=sig,
+                vis_idx=vis_idx,
                 grid_hw=grid_hw,
-                prefix_ids=tuple(int(x) for x in prefix_ids_np[0].tolist()),
-                visual_hidden=visual_hidden,
-                cache_snapshots=snapshots,
-                next_pos_id=next_pos_id,
+                sig=sig,
+                cached_vis_features=cached_vis_features,
             )
-            self._prefix_cache.put(entry)
+            visual_hidden = entry.visual_hidden
 
             # 2) Prefill short instruction suffix on a restored clone (leaves snapshot untouched)
             query_hidden = self._run_suffix_with_cache(full_ids_np[:, prefix_len:], entry)
@@ -875,9 +1033,9 @@ class MantisMLXPointer:
         t_ptr = time.perf_counter()
 
         timings = {
-            "resize_ms": round((t_resize - t0) * 1000.0, 2),
-            "fuzzy_diff_ms": round((t_fuzzy - t_resize) * 1000.0, 2),
-            "preprocess_ms": round((t_pre - t_fuzzy) * 1000.0, 2),
+            "resize_ms": round((t_resize - t_fuzzy) * 1000.0, 2),
+            "fuzzy_diff_ms": round((t_fuzzy - t0) * 1000.0, 2),
+            "preprocess_ms": round((t_pre - t_resize) * 1000.0, 2),
             "vision_ms": round((t_vis - t_pre) * 1000.0, 2),
             "llm_prefill_ms": round((t_llm - t_vis) * 1000.0, 2),
             "pointer_head_ms": round((t_ptr - t_llm) * 1000.0, 2),
@@ -905,6 +1063,24 @@ class MantisMLXPointer:
         coarse_to_fine: CoarseToFineConfig | CoarseToFineMode | None = None,
     ) -> PointerClickResult:
         """Predict click coordinates `(x_norm, y_norm)` + pixel coords + timings."""
+        with self._mlx_lock:
+            return self._predict_unlocked(
+                image,
+                instruction,
+                coord_mode=coord_mode,
+                local_window_radius=local_window_radius,
+                coarse_to_fine=coarse_to_fine,
+            )
+
+    def _predict_unlocked(
+        self,
+        image: Image.Image,
+        instruction: str,
+        *,
+        coord_mode: CoordMode = "local",
+        local_window_radius: int | None = None,
+        coarse_to_fine: CoarseToFineConfig | CoarseToFineMode | None = None,
+    ) -> PointerClickResult:
         radius = self.local_window_radius if local_window_radius is None else local_window_radius
         if isinstance(coarse_to_fine, str):
             ctf = CoarseToFineConfig(mode=coarse_to_fine)

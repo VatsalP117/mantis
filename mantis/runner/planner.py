@@ -30,13 +30,24 @@ StepKind = Literal[
     "click",
     "type",
     "fill_field",
+    "contextual_search",
     "scroll",
     "wait",
     "confirm",
 ]
 
 VALID_STEP_KINDS: frozenset[str] = frozenset(
-    {"open_app", "hotkey", "click", "type", "fill_field", "scroll", "wait", "confirm"}
+    {
+        "open_app",
+        "hotkey",
+        "click",
+        "type",
+        "fill_field",
+        "contextual_search",
+        "scroll",
+        "wait",
+        "confirm",
+    }
 )
 
 
@@ -156,9 +167,66 @@ def _is_known_app(raw: str) -> bool:
 
 
 _POLITE_PREFIX_RE = re.compile(
-    r"^(?:(?:hey\s+)?mantis[\s,]+|please\s+|can\s+you\s+|could\s+you\s+)+",
+    r"^(?:(?:hey\s+)?mantis[\s,]+|(?:um|uh|erm|hmm|okay|ok|so|well)[\s,]+|please\s+|can\s+you\s+|could\s+you\s+)+",
     re.IGNORECASE,
 )
+
+_SELF_CORRECTION_SPLIT_RE = re.compile(
+    r"(?:,\s*|\s+)(?:no\s+wait|wait\s+no|scratch\s+that|actually|i\s+mean|sorry|make\s+that)(?:[,:\s]+|$)",
+    re.IGNORECASE,
+)
+
+_LEADING_ACTION_VERB_RE = re.compile(
+    r"^(open|launch|switch\s+to|click|tap|press|hit|select|toggle|close|type|enter|write|scroll|go\s+to|navigate\s+to|search\s+for|google|find|double[\s-]?click|right[\s-]?click)\b",
+    re.IGNORECASE,
+)
+
+
+def _has_quoted_repair_cue(text: str) -> bool:
+    """Return True if a repair keyword appears strictly inside quotes."""
+    for m in re.finditer(r"\"[^\"]*\"|'[^']*'", text):
+        if _SELF_CORRECTION_SPLIT_RE.search(m.group(0)):
+            return True
+    return False
+
+
+def normalize_spoken_intent(intent: str) -> str:
+    """Normalize conversational fillers and spoken self-corrections before planning.
+
+    Examples:
+    - `"Okay, um, open Safari, actually open Notes"` -> `"open Notes"`
+    - `"open Chrome, I mean Slack"` -> `"open Slack"` (inherits leading verb `open`)
+    - `"click Save, no wait, Cancel"` -> `"click Cancel"` (inherits leading verb `click`)
+    - `"type 'I actually like this'"` -> untouched (preserves quoted / typed payloads)
+    """
+    raw = _POLITE_PREFIX_RE.sub("", (intent or "").strip()).strip().rstrip(".!?;:")
+    if not raw:
+        return ""
+
+    # Never split inside quoted text or plain `type ...` dictations unless the tail starts a fresh command
+    is_type_payload = bool(re.match(r"^(?:type|enter|write)\s+", raw, flags=re.IGNORECASE))
+    if not _has_quoted_repair_cue(raw):
+        matches = list(_SELF_CORRECTION_SPLIT_RE.finditer(raw))
+        if matches:
+            last_m = matches[-1]
+            head = raw[: last_m.start()].strip(" ,.;:!?")
+            tail = raw[last_m.end() :].strip(" ,.;:!?")
+            tail = _POLITE_PREFIX_RE.sub("", tail).strip(" ,.;:!?")
+            if tail:
+                tail_has_verb = bool(_LEADING_ACTION_VERB_RE.match(tail))
+                if not is_type_payload or tail_has_verb:
+                    if not tail_has_verb and head:
+                        # Inherit the leading action verb from the abandoned clause ("open Safari, actually Notes")
+                        # Use the very first clause before any earlier correction
+                        first_clause = _SELF_CORRECTION_SPLIT_RE.split(raw)[0].strip()
+                        vm = _LEADING_ACTION_VERB_RE.match(first_clause)
+                        if vm:
+                            verb = vm.group(1)
+                            tail = f"{verb} {tail}"
+                    raw = tail
+
+    raw = re.sub(r"(?:,\s*|\s+)(?:please|thanks|thank\s+you)$", "", raw, flags=re.IGNORECASE).strip()
+    return raw.rstrip(".!?;:")
 
 # Instant (<20 ms) universal macOS & browser voice shortcuts
 _INSTANT_HOTKEY_PATTERNS: tuple[tuple[re.Pattern[str], tuple[str, ...], str], ...] = (
@@ -199,7 +267,7 @@ class RulePlanner:
 
     def plan(self, intent: str, *, profile: UserProfile | None = None) -> ActionPlan:
         t0 = time.perf_counter()
-        raw = _POLITE_PREFIX_RE.sub("", intent.strip()).strip().rstrip(".!?;:")
+        raw = normalize_spoken_intent(intent)
         if not raw:
             raise ValueError("Intent must be non-empty")
 
@@ -246,10 +314,10 @@ class RulePlanner:
             ]
             notes = "browser:go_to_url"
 
-        # Pattern 0d: "google <query>" / "search for <query>"
+        # Pattern 0d1: Explicit web search ("google <query>" / "search google for <query>")
         elif (
             m := re.match(
-                r"^(?:google|search\s+for|search\s+google\s+for)\s+(.+)$",
+                r"^(?:google|search\s+google\s+for)\s+(.+)$",
                 raw,
                 flags=re.IGNORECASE,
             )
@@ -262,6 +330,19 @@ class RulePlanner:
                 ActionStep(kind="hotkey", keys=("enter",)),
             ]
             notes = "browser:web_search"
+
+        # Pattern 0d2: Contextual "search for <query>" (uses active page/app search box first,
+        # falling back cleanly to a new browser search tab when no search field is present)
+        elif (
+            m := re.match(
+                r"^search\s+for\s+(.+)$",
+                raw,
+                flags=re.IGNORECASE,
+            )
+        ):
+            query = m.group(1).strip()
+            steps = [ActionStep(kind="contextual_search", text=query)]
+            notes = "contextual_search"
 
         # Pattern 0e: "find on page <text>" / "find <text>"
         elif (
