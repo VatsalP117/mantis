@@ -58,12 +58,20 @@ from mantis.runner.planner import (
     normalize_spoken_intent,
 )
 from mantis.runner.profile import UserProfile
-from mantis.runner.safety import assess_step_safety, is_destructive_text
+from mantis.runner.safety import (
+    AppPolicyStore,
+    AppTrustPolicy,
+    assess_step_safety,
+    is_destructive_text,
+)
 
 if TYPE_CHECKING:
     from mantis.mlx.router_runtime import SemanticRouterBackend
 
 ConfirmFn = Callable[[ActionStep, tuple[str, ...]], bool]
+AppPermissionFn = Callable[[str, str | None, str], AppTrustPolicy | None]
+ActionTagCallback = Callable[[float, float, str, str, bool], None]
+StepProgressCallback = Callable[[dict[str, Any]], None]
 
 
 class VisualPointerEngine(Protocol):
@@ -110,6 +118,7 @@ class TaskExecutionReport:
     total_ms: float
     succeeded: bool
     steps: tuple[StepExecutionLog, ...] = ()
+    frontmost_app: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -119,6 +128,7 @@ class TaskExecutionReport:
             "planning_ms": self.planning_ms,
             "total_ms": self.total_ms,
             "succeeded": self.succeeded,
+            "frontmost_app": self.frontmost_app,
             "steps": [asdict(s) for s in self.steps],
         }
 
@@ -172,6 +182,38 @@ def _default_macos_cursor_pos() -> tuple[float, float] | None:
         return None
 
 
+def _default_focused_ax_role() -> str | None:
+    """Return currently focused AX role (e.g. 'AXSecureTextField') or None."""
+    try:
+        sig = get_focused_ax_signature()
+        if sig is None:
+            return None
+        return str(sig[0]) if sig else None
+    except Exception:
+        return None
+
+
+def _format_step_action_tag(
+    kind: str,
+    *,
+    target: str = "",
+    text: str = "",
+    preview_only: bool = False,
+) -> str:
+    prefix = "preview " if preview_only else ""
+    if kind == "type" and text:
+        short = text.strip()[:24]
+        return f'{prefix}type "{short}"'
+    clean_target = target.strip()
+    if clean_target.lower().startswith(f"{kind.lower()} "):
+        clean_target = clean_target[len(kind) + 1 :].strip()
+    if kind == "fill_field" and clean_target:
+        return f'{prefix}fill "{clean_target[:24]}"'
+    if clean_target:
+        return f'{prefix}{kind} "{clean_target[:26]}"'
+    return f"{prefix}{kind}".strip()
+
+
 class MantisEverydayRunner:
     """Unified 3-layer local macOS computer-use runner (OS + Hybrid AX/MLX + Planner)."""
 
@@ -201,8 +243,13 @@ class MantisEverydayRunner:
         takeover_threshold_pt: float = 45.0,
         abort_event: threading.Event | None = None,
         on_click_callback: ClickReticleCallback | None = None,
+        on_action_tag_callback: ActionTagCallback | None = None,
+        on_step_progress_callback: StepProgressCallback | None = None,
         on_destructive_preview_callback: DestructivePreviewCallback | None = None,
         on_destructive_preview_clear_callback: DestructivePreviewClearCallback | None = None,
+        policy_store: AppPolicyStore | None = None,
+        app_permission_fn: AppPermissionFn | None = None,
+        focused_role_fn: Callable[[], str | None] | None = None,
         verify_clicks: bool = True,
         verify_settle_s: float = 0.12,
         verify_local_diff_threshold: float = 0.008,
@@ -248,8 +295,13 @@ class MantisEverydayRunner:
         self.takeover_threshold_pt = float(takeover_threshold_pt)
         self.abort_event: threading.Event | None = abort_event
         self.on_click_callback = on_click_callback
+        self.on_action_tag_callback = on_action_tag_callback
+        self.on_step_progress_callback = on_step_progress_callback
         self.on_destructive_preview_callback = on_destructive_preview_callback
         self.on_destructive_preview_clear_callback = on_destructive_preview_clear_callback
+        self.policy_store: AppPolicyStore | None = policy_store
+        self.app_permission_fn: AppPermissionFn | None = app_permission_fn
+        self.focused_role_fn: Callable[[], str | None] | None = focused_role_fn
         self.verify_clicks = bool(verify_clicks)
         self.verify_settle_s = max(0.0, float(verify_settle_s))
         self.verify_local_diff_threshold = float(verify_local_diff_threshold)
@@ -301,6 +353,109 @@ class MantisEverydayRunner:
         )
         return report
 
+    def _emit_action_visual(
+        self,
+        x_pt: float,
+        y_pt: float,
+        source: str,
+        *,
+        kind: str = "click",
+        target: str = "",
+        text: str = "",
+        preview_only: bool = False,
+    ) -> None:
+        if self.on_action_tag_callback is not None:
+            tag = _format_step_action_tag(kind, target=target, text=text, preview_only=preview_only)
+            try:
+                self.on_action_tag_callback(x_pt, y_pt, tag, source, preview_only)
+                return
+            except Exception:
+                pass
+        if self.on_click_callback is not None:
+            try:
+                self.on_click_callback(x_pt, y_pt, source)
+            except Exception:
+                pass
+
+    def _emit_step_progress(
+        self,
+        *,
+        step_idx: int,
+        kind: str,
+        status: str,
+        detail: str,
+        app_name: str | None = None,
+    ) -> None:
+        if self.on_step_progress_callback is None:
+            return
+        try:
+            self.on_step_progress_callback(
+                {
+                    "step_index": step_idx,
+                    "kind": kind,
+                    "status": status,
+                    "detail": detail,
+                    "app_name": app_name,
+                }
+            )
+        except Exception:
+            pass
+
+    def _get_focused_role(self, backend: MacOSBackend, *, dry_run: bool) -> str | None:
+        if self.focused_role_fn is not None:
+            try:
+                return self.focused_role_fn()
+            except Exception:
+                return None
+        if not dry_run and isinstance(backend, LiveMacOSBackend):
+            return _default_focused_ax_role()
+        return None
+
+    def _get_bundle_id(self, backend: MacOSBackend, explicit_bundle_id: str | None) -> str | None:
+        if explicit_bundle_id:
+            return explicit_bundle_id
+        getter = getattr(backend, "get_frontmost_bundle_id", None)
+        if callable(getter):
+            try:
+                return getter()
+            except Exception:
+                return None
+        return None
+
+    def _resolve_app_trust_policy(
+        self,
+        *,
+        app_name: str | None,
+        bundle_id: str | None,
+        intent: str,
+        dry_run: bool,
+        task_cache: dict[str, AppTrustPolicy],
+    ) -> tuple[bool, bool, str | None]:
+        """Return `(allowed, preview_only, denial_reason)` for per-app trust policies."""
+        if dry_run or self.policy_store is None or not (app_name or bundle_id):
+            return True, False, None
+        cache_key = (bundle_id or app_name or "").strip().lower()
+        if cache_key in task_cache:
+            pol = task_cache[cache_key]
+            return True, (pol == "show_only"), None
+
+        pol = self.policy_store.get_policy(app_name, bundle_id=bundle_id, default="ask")
+        if pol == "ask":
+            if self.app_permission_fn is None:
+                return True, False, None
+            choice = self.app_permission_fn(app_name or bundle_id or "App", bundle_id, intent)
+            if choice is None:
+                return (
+                    False,
+                    False,
+                    f"User cancelled permission prompt for {app_name or bundle_id}",
+                )
+            self.policy_store.set_policy(choice, app_name=app_name, bundle_id=bundle_id)
+            pol = choice
+
+        task_cache[cache_key] = pol
+        return True, (pol == "show_only"), None
+
     def run_task(
         self,
         intent: str,
@@ -311,6 +466,9 @@ class MantisEverydayRunner:
         overlay_dir: str | Path | None = None,
         confirm_fn: ConfirmFn | None = None,
         abort_event: threading.Event | None = None,
+        mcp_mode: bool = False,
+        allow_mcp_blocked_apps: bool = False,
+        bundle_id: str | None = None,
     ) -> TaskExecutionReport:
         """Plan via deterministic fast-path + optional semantic closed-loop router, then execute."""
         if self.router is not None:
@@ -322,6 +480,9 @@ class MantisEverydayRunner:
                 overlay_dir=Path(overlay_dir) if overlay_dir else None,
                 confirm_fn=confirm_fn,
                 abort_event=abort_event,
+                mcp_mode=mcp_mode,
+                allow_mcp_blocked_apps=allow_mcp_blocked_apps,
+                bundle_id=bundle_id,
             )
         plan = self.planner.plan(intent, profile=self.profile)
         return self.execute_plan(
@@ -332,6 +493,9 @@ class MantisEverydayRunner:
             overlay_dir=Path(overlay_dir) if overlay_dir else None,
             confirm_fn=confirm_fn,
             abort_event=abort_event,
+            mcp_mode=mcp_mode,
+            allow_mcp_blocked_apps=allow_mcp_blocked_apps,
+            bundle_id=bundle_id,
         )
 
     def run_closed_loop(
@@ -346,6 +510,9 @@ class MantisEverydayRunner:
         abort_event: threading.Event | None = None,
         max_steps: int = 8,
         settle_s: float = 0.16,
+        mcp_mode: bool = False,
+        allow_mcp_blocked_apps: bool = False,
+        bundle_id: str | None = None,
     ) -> TaskExecutionReport:
         """Phase 10 closed-loop execution: fast rules -> observe -> 1-token route/decide -> act -> settle.
 
@@ -378,6 +545,9 @@ class MantisEverydayRunner:
                 overlay_dir=overlay_dir,
                 confirm_fn=confirm_fn,
                 abort_event=abort_event,
+                mcp_mode=mcp_mode,
+                allow_mcp_blocked_apps=allow_mcp_blocked_apps,
+                bundle_id=bundle_id,
             )
 
         active_abort = abort_event if abort_event is not None else self.abort_event
@@ -405,6 +575,8 @@ class MantisEverydayRunner:
         done_history: list[str] = []
         last_action_sig: tuple[str, str] | None = None
         last_synthetic_pt: tuple[float, float] | None = None
+        last_front_app: str | None = None
+        trust_cache: dict[str, AppTrustPolicy] = {}
         live_cursor_fn = self.cursor_pos_fn or (
             None if (dry_run or not isinstance(backend, LiveMacOSBackend)) else _default_macos_cursor_pos
         )
@@ -448,13 +620,20 @@ class MantisEverydayRunner:
             # 1. Observe live screen (AX elements + frontmost app)
             elements, ax_app = self.ax_elements_fn()
             front_app = ax_app or backend.get_frontmost_app() or "macOS App"
+            last_front_app = front_app
+            cur_bundle_id = self._get_bundle_id(backend, bundle_id)
+            focused_role = self._get_focused_role(backend, dry_run=dry_run)
 
-            # Enforce sensitive-app guardrail before acting
+            # Enforce sensitive-app, password/security prompt & MCP guardrails before acting
             dummy_step = ActionStep(kind="click", target=normalized)
             app_safety = assess_step_safety(
                 dummy_step,
                 frontmost_app=front_app,
+                bundle_id=cur_bundle_id,
+                focused_role=focused_role,
                 allow_sensitive_apps=self.allow_sensitive_apps,
+                mcp_mode=mcp_mode,
+                allow_mcp_blocked_apps=allow_mcp_blocked_apps,
             )
             if not app_safety.allowed:
                 logs.append(
@@ -468,6 +647,28 @@ class MantisEverydayRunner:
                 )
                 succeeded = False
                 break
+
+            # Per-app trust policy (Allow Once / Always Allow / Just Show Me)
+            trust_ok, preview_only, denial_msg = self._resolve_app_trust_policy(
+                app_name=front_app,
+                bundle_id=cur_bundle_id,
+                intent=normalized,
+                dry_run=dry_run,
+                task_cache=trust_cache,
+            )
+            if not trust_ok:
+                logs.append(
+                    StepExecutionLog(
+                        index=step_idx,
+                        kind="router",
+                        status="denied",
+                        duration_ms=round((time.perf_counter() - t_step0) * 1000.0, 2),
+                        detail=denial_msg or "Permission denied by user",
+                    )
+                )
+                succeeded = False
+                break
+            step_status_ok = "preview" if preview_only else status_ok
 
             # 2. Single-pass 1-token semantic Route decision (reusing screen prefix cache!)
             screen = serialize_screen_prefix(front_app, elements, query=normalized)
@@ -550,6 +751,7 @@ class MantisEverydayRunner:
                     step=step,
                     backend=backend,
                     dry_run=dry_run,
+                    preview_only=preview_only,
                     window_only=window_only,
                     has_static_image=(static_image is not None),
                     overlay_dir=overlay_dir,
@@ -559,8 +761,8 @@ class MantisEverydayRunner:
                 )
                 logs.append(step_log)
                 done_history.append(f"opened {app_target}")
-                if not is_compound or step_log.status not in ("ok", "dry_run"):
-                    succeeded = step_log.status in ("ok", "dry_run")
+                if preview_only or not is_compound or step_log.status not in ("ok", "dry_run", "preview"):
+                    succeeded = step_log.status in ("ok", "dry_run", "preview")
                     break
 
             elif r_dec.route == "press":
@@ -599,6 +801,7 @@ class MantisEverydayRunner:
                     step=step,
                     backend=backend,
                     dry_run=dry_run,
+                    preview_only=preview_only,
                     window_only=window_only,
                     has_static_image=(static_image is not None),
                     overlay_dir=overlay_dir,
@@ -608,8 +811,8 @@ class MantisEverydayRunner:
                 )
                 logs.append(step_log)
                 done_history.append(f"pressed {'+'.join(keys)}")
-                if not is_compound or step_log.status not in ("ok", "dry_run"):
-                    succeeded = step_log.status in ("ok", "dry_run")
+                if preview_only or not is_compound or step_log.status not in ("ok", "dry_run", "preview"):
+                    succeeded = step_log.status in ("ok", "dry_run", "preview")
                     break
 
             elif r_dec.route == "scroll":
@@ -623,6 +826,7 @@ class MantisEverydayRunner:
                     step=step,
                     backend=backend,
                     dry_run=dry_run,
+                    preview_only=preview_only,
                     window_only=window_only,
                     has_static_image=(static_image is not None),
                     overlay_dir=overlay_dir,
@@ -632,8 +836,8 @@ class MantisEverydayRunner:
                 )
                 logs.append(step_log)
                 done_history.append(f"scrolled {'up' if dy > 0 else 'down'}")
-                if not is_compound or step_log.status not in ("ok", "dry_run"):
-                    succeeded = step_log.status in ("ok", "dry_run")
+                if preview_only or not is_compound or step_log.status not in ("ok", "dry_run", "preview"):
+                    succeeded = step_log.status in ("ok", "dry_run", "preview")
                     break
 
             elif r_dec.route == "type":
@@ -657,36 +861,54 @@ class MantisEverydayRunner:
                 if d_dec.element is not None and d_dec.element.frame_pt is not None:
                     ex, ey, ew, eh = d_dec.element.frame_pt
                     cx, cy = round(ex + ew * 0.5, 2), round(ey + eh * 0.5, 2)
-                    backend.click_at(cx, cy, button="left", clicks=1)
                     click_pt = (cx, cy)
-                    last_synthetic_pt = click_pt
+                    self._emit_action_visual(
+                        cx,
+                        cy,
+                        f"router:decide:{d_dec.element_id}",
+                        kind="type",
+                        target=d_dec.element.label or normalized,
+                        text=text_arg,
+                        preview_only=preview_only,
+                    )
+                    if not preview_only:
+                        backend.click_at(cx, cy, button="left", clicks=1)
+                        last_synthetic_pt = click_pt
+                        if not dry_run:
+                            self._sleep_interruptible(0.08, active_abort)
+                        backend.press_hotkey(["cmd", "a"])
+                if not preview_only:
+                    backend.type_text(text_arg)
+                    if __import__("re").match(r"^(?:search|find|look\s+up)\b", normalized, flags=__import__("re").IGNORECASE):
+                        backend.press_hotkey(["enter"])
                     if not dry_run:
-                        self._sleep_interruptible(0.08, active_abort)
-                    backend.press_hotkey(["cmd", "a"])
-                backend.type_text(text_arg)
-                if __import__("re").match(r"^(?:search|find|look\s+up)\b", normalized, flags=__import__("re").IGNORECASE):
-                    backend.press_hotkey(["enter"])
-                if not dry_run:
-                    try:
-                        self.ax_invalidate_fn(False)
-                    except Exception:
-                        pass
+                        try:
+                            self.ax_invalidate_fn(False)
+                        except Exception:
+                            pass
                 dur = round((time.perf_counter() - t_step0) * 1000.0, 2)
+                detail_str = (
+                    f"{'preview ' if preview_only else ''}type {self.profile.mask_text(text_arg)!r} "
+                    f"[router:decide:{d_dec.element_id}]"
+                )
                 logs.append(
                     StepExecutionLog(
                         index=step_idx,
                         kind="type",
-                        status=status_ok,
+                        status=step_status_ok,
                         duration_ms=dur,
-                        detail=f"type {self.profile.mask_text(text_arg)!r} [router:decide:{d_dec.element_id}]",
+                        detail=detail_str,
                         click_xy_pt=click_pt,
                         confidence=d_dec.confidence,
                         grounding_source=f"router:decide:{d_dec.element_id}",
                         timings_ms={**r_dec.timings_ms, "decide_ms": d_dec.timings_ms.get("total_ms", 0.0), "total_ms": dur},
                     )
                 )
+                self._emit_step_progress(
+                    step_idx=step_idx, kind="type", status=step_status_ok, detail=detail_str, app_name=front_app
+                )
                 done_history.append(f"typed {text_arg!r}")
-                if not is_compound:
+                if preview_only or not is_compound:
                     break
 
             else:
@@ -748,29 +970,34 @@ class MantisEverydayRunner:
                             succeeded = False
                             break
 
-                    backend.click_at(cx, cy, button="left", clicks=1)
-                    last_synthetic_pt = (cx, cy)
-                    if self.on_click_callback is not None:
-                        try:
-                            self.on_click_callback(cx, cy, f"router:decide:{d_dec.element_id}")
-                        except Exception:
-                            pass
-                    if not dry_run:
+                    if not preview_only:
+                        backend.click_at(cx, cy, button="left", clicks=1)
+                        last_synthetic_pt = (cx, cy)
+                    self._emit_action_visual(
+                        cx,
+                        cy,
+                        f"router:decide:{d_dec.element_id}",
+                        kind="click",
+                        target=d_dec.element.label or normalized,
+                        preview_only=preview_only,
+                    )
+                    if not dry_run and not preview_only:
                         try:
                             self.ax_invalidate_fn(False)
                         except Exception:
                             pass
                     dur = round((time.perf_counter() - t_step0) * 1000.0, 2)
+                    detail_str = (
+                        f"{'preview ' if preview_only else ''}click {d_dec.element.label or normalized!r} "
+                        f"[router:decide:{d_dec.element_id}] @ pt=({cx:.1f}, {cy:.1f})"
+                    )
                     logs.append(
                         StepExecutionLog(
                             index=step_idx,
                             kind="click",
-                            status=status_ok,
+                            status=step_status_ok,
                             duration_ms=dur,
-                            detail=(
-                                f"click {d_dec.element.label or normalized!r} "
-                                f"[router:decide:{d_dec.element_id}] @ pt=({cx:.1f}, {cy:.1f})"
-                            ),
+                            detail=detail_str,
                             click_xy_pt=(cx, cy),
                             confidence=d_dec.confidence,
                             grounding_source=f"router:decide:{d_dec.element_id}",
@@ -781,8 +1008,11 @@ class MantisEverydayRunner:
                             },
                         )
                     )
+                    self._emit_step_progress(
+                        step_idx=step_idx, kind="click", status=step_status_ok, detail=detail_str, app_name=front_app
+                    )
                     done_history.append(f"clicked {d_dec.element.label or normalized}")
-                    if not is_compound:
+                    if preview_only or not is_compound:
                         break
                 else:
                     # AX Decide returned `none` -> seamless fallback to Closed-Menu -> Vision OCR -> Mantis v3 MLX!
@@ -811,6 +1041,7 @@ class MantisEverydayRunner:
                         step=fallback_step,
                         backend=backend,
                         dry_run=dry_run,
+                        preview_only=preview_only,
                         window_only=window_only,
                         has_static_image=(static_image is not None),
                         overlay_dir=overlay_dir,
@@ -820,11 +1051,18 @@ class MantisEverydayRunner:
                         confirm_fn=confirm_fn,
                     )
                     logs.append(step_log)
+                    self._emit_step_progress(
+                        step_idx=step_idx,
+                        kind=step_log.kind,
+                        status=step_log.status,
+                        detail=step_log.detail,
+                        app_name=front_app,
+                    )
                     if step_log.click_xy_pt is not None:
                         last_synthetic_pt = step_log.click_xy_pt
                     done_history.append(f"visual-clicked {normalized}")
-                    if not is_compound or step_log.status not in ("ok", "dry_run"):
-                        succeeded = step_log.status in ("ok", "dry_run")
+                    if preview_only or not is_compound or step_log.status not in ("ok", "dry_run", "preview"):
+                        succeeded = step_log.status in ("ok", "dry_run", "preview")
                         break
 
             # Wait briefly for UI to settle before next closed-loop observation
@@ -844,6 +1082,7 @@ class MantisEverydayRunner:
             total_ms=total_ms,
             succeeded=succeeded,
             steps=tuple(logs),
+            frontmost_app=last_front_app,
         )
 
     def execute_plan(
@@ -857,6 +1096,9 @@ class MantisEverydayRunner:
         explicit_overlay_path: Path | None = None,
         confirm_fn: ConfirmFn | None = None,
         abort_event: threading.Event | None = None,
+        mcp_mode: bool = False,
+        allow_mcp_blocked_apps: bool = False,
+        bundle_id: str | None = None,
     ) -> TaskExecutionReport:
         """Execute an ActionPlan step-by-step with safety guardrails & Skydive abort hooks."""
         t_all0 = time.perf_counter()
@@ -878,6 +1120,8 @@ class MantisEverydayRunner:
         logs: list[StepExecutionLog] = []
         succeeded = True
         last_synthetic_pt: tuple[float, float] | None = None
+        last_front_app: str | None = None
+        trust_cache: dict[str, AppTrustPolicy] = {}
         live_cursor_fn = self.cursor_pos_fn or (
             None if (dry_run or not isinstance(backend, LiveMacOSBackend)) else _default_macos_cursor_pos
         )
@@ -924,10 +1168,17 @@ class MantisEverydayRunner:
                         break
 
             front_app = backend.get_frontmost_app()
+            last_front_app = front_app or last_front_app
+            cur_bundle_id = self._get_bundle_id(backend, bundle_id)
+            focused_role = self._get_focused_role(backend, dry_run=dry_run)
             safety = assess_step_safety(
                 step,
                 frontmost_app=front_app,
+                bundle_id=cur_bundle_id,
+                focused_role=focused_role,
                 allow_sensitive_apps=self.allow_sensitive_apps,
+                mcp_mode=mcp_mode,
+                allow_mcp_blocked_apps=allow_mcp_blocked_apps,
             )
 
             if not safety.allowed:
@@ -938,6 +1189,27 @@ class MantisEverydayRunner:
                         status="blocked",
                         duration_ms=round((time.perf_counter() - t_step0) * 1000.0, 2),
                         detail="; ".join(safety.reasons),
+                    )
+                )
+                succeeded = False
+                break
+
+            # Per-app trust policy (Allow Once / Always Allow / Just Show Me)
+            trust_ok, preview_only, denial_msg = self._resolve_app_trust_policy(
+                app_name=front_app,
+                bundle_id=cur_bundle_id,
+                intent=plan.intent,
+                dry_run=dry_run,
+                task_cache=trust_cache,
+            )
+            if not trust_ok:
+                logs.append(
+                    StepExecutionLog(
+                        index=idx,
+                        kind=step.kind,
+                        status="denied",
+                        duration_ms=round((time.perf_counter() - t_step0) * 1000.0, 2),
+                        detail=denial_msg or "Permission denied by user",
                     )
                 )
                 succeeded = False
@@ -1016,6 +1288,7 @@ class MantisEverydayRunner:
                 step=step,
                 backend=backend,
                 dry_run=dry_run,
+                preview_only=preview_only,
                 window_only=window_only,
                 has_static_image=(static_image is not None),
                 overlay_dir=overlay_dir,
@@ -1026,6 +1299,13 @@ class MantisEverydayRunner:
                 confirm_fn=confirm_fn,
             )
             logs.append(step_log)
+            self._emit_step_progress(
+                step_idx=idx,
+                kind=step_log.kind,
+                status=step_log.status,
+                detail=step_log.detail,
+                app_name=front_app,
+            )
             if step_log.click_xy_pt is not None and step_log.status in ("ok", "dry_run"):
                 last_synthetic_pt = step_log.click_xy_pt
             if step_log.status in ("error", "blocked", "denied", "aborted"):
@@ -1041,6 +1321,7 @@ class MantisEverydayRunner:
             total_ms=total_ms,
             succeeded=succeeded,
             steps=tuple(logs),
+            frontmost_app=last_front_app,
         )
 
     def _ground_target(
@@ -1212,6 +1493,7 @@ class MantisEverydayRunner:
         step: ActionStep,
         backend: MacOSBackend,
         dry_run: bool,
+        preview_only: bool = False,
         window_only: bool,
         has_static_image: bool = False,
         overlay_dir: Path | None,
@@ -1222,10 +1504,10 @@ class MantisEverydayRunner:
         confirm_fn: ConfirmFn | None = None,
     ) -> StepExecutionLog:
         t0 = time.perf_counter()
-        status = "dry_run" if dry_run else "ok"
+        status = "preview" if preview_only else ("dry_run" if dry_run else "ok")
 
         def _after_live_mutation(*, include_menus: bool = False) -> None:
-            if not dry_run:
+            if not dry_run and not preview_only:
                 try:
                     self.ax_invalidate_fn(include_menus)
                 except Exception:
@@ -1234,37 +1516,40 @@ class MantisEverydayRunner:
         try:
             if step.kind == "open_app":
                 assert step.app is not None
-                backend.open_app(step.app)
+                if not preview_only:
+                    backend.open_app(step.app)
                 _after_live_mutation(include_menus=True)
                 return StepExecutionLog(
                     index=idx,
                     kind=step.kind,
                     status=status,
                     duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
-                    detail=f"open -a {step.app!r}",
+                    detail=f"{'preview ' if preview_only else ''}open -a {step.app!r}",
                 )
 
             if step.kind == "hotkey":
-                backend.press_hotkey(step.keys)
+                if not preview_only:
+                    backend.press_hotkey(step.keys)
                 _after_live_mutation(include_menus=False)
                 return StepExecutionLog(
                     index=idx,
                     kind=step.kind,
                     status=status,
                     duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
-                    detail=f"hotkey {'+'.join(step.keys)}",
+                    detail=f"{'preview ' if preview_only else ''}hotkey {'+'.join(step.keys)}",
                 )
 
             if step.kind == "type":
                 text = step.text or ""
-                backend.type_text(text)
+                if not preview_only:
+                    backend.type_text(text)
                 _after_live_mutation(include_menus=False)
                 return StepExecutionLog(
                     index=idx,
                     kind=step.kind,
                     status=status,
                     duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
-                    detail=f"type {self.profile.mask_text(text)!r}",
+                    detail=f"{'preview ' if preview_only else ''}type {self.profile.mask_text(text)!r}",
                 )
 
             if step.kind == "contextual_search":
@@ -1280,28 +1565,30 @@ class MantisEverydayRunner:
                     ground_ms = (time.perf_counter() - t_s0) * 1000.0
 
                 if search_match is not None:
-                    backend.click_at(search_match.x_pt, search_match.y_pt, button="left", clicks=1)
-                    if self.on_click_callback is not None:
-                        try:
-                            self.on_click_callback(
-                                search_match.x_pt,
-                                search_match.y_pt,
-                                f"ax:{search_match.strategy}",
-                            )
-                        except Exception:
-                            pass
-                    if not dry_run:
-                        if self._sleep_interruptible(0.08, active_abort):
-                            return StepExecutionLog(
-                                index=idx,
-                                kind=step.kind,
-                                status="aborted",
-                                duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
-                                detail="Esc instant-abort triggered during contextual search",
-                            )
-                    backend.press_hotkey(["cmd", "a"])
-                    backend.type_text(query)
-                    backend.press_hotkey(["enter"])
+                    if not preview_only:
+                        backend.click_at(search_match.x_pt, search_match.y_pt, button="left", clicks=1)
+                    self._emit_action_visual(
+                        search_match.x_pt,
+                        search_match.y_pt,
+                        f"ax:{search_match.strategy}",
+                        kind="type",
+                        target=search_match.element.label or "search",
+                        text=query,
+                        preview_only=preview_only,
+                    )
+                    if not preview_only:
+                        if not dry_run:
+                            if self._sleep_interruptible(0.08, active_abort):
+                                return StepExecutionLog(
+                                    index=idx,
+                                    kind=step.kind,
+                                    status="aborted",
+                                    duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                                    detail="Esc instant-abort triggered during contextual search",
+                                )
+                        backend.press_hotkey(["cmd", "a"])
+                        backend.type_text(query)
+                        backend.press_hotkey(["enter"])
                     _after_live_mutation(include_menus=False)
                     dur = round((time.perf_counter() - t0) * 1000.0, 2)
                     return StepExecutionLog(
@@ -1345,34 +1632,36 @@ class MantisEverydayRunner:
                 )
 
             if step.kind == "scroll":
-                backend.scroll(step.scroll_dy)
+                if not preview_only:
+                    backend.scroll(step.scroll_dy)
                 _after_live_mutation(include_menus=False)
                 return StepExecutionLog(
                     index=idx,
                     kind=step.kind,
                     status=status,
                     duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
-                    detail=f"scroll dy={step.scroll_dy}",
+                    detail=f"{'preview ' if preview_only else ''}scroll dy={step.scroll_dy}",
                 )
 
             if step.kind == "wait":
-                if not dry_run and active_abort is not None and step.seconds > 0:
-                    if self._sleep_interruptible(step.seconds, active_abort):
-                        return StepExecutionLog(
-                            index=idx,
-                            kind=step.kind,
-                            status="aborted",
-                            duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
-                            detail="Esc instant-abort triggered during wait",
-                        )
-                else:
-                    backend.wait(step.seconds)
+                if not preview_only:
+                    if not dry_run and active_abort is not None and step.seconds > 0:
+                        if self._sleep_interruptible(step.seconds, active_abort):
+                            return StepExecutionLog(
+                                index=idx,
+                                kind=step.kind,
+                                status="aborted",
+                                duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                                detail="Esc instant-abort triggered during wait",
+                            )
+                    else:
+                        backend.wait(step.seconds)
                 return StepExecutionLog(
                     index=idx,
                     kind=step.kind,
                     status=status,
                     duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
-                    detail=f"wait {step.seconds:.2f}s",
+                    detail=f"{'preview ' if preview_only else ''}wait {step.seconds:.2f}s",
                 )
 
             if step.kind == "confirm":
@@ -1490,6 +1779,7 @@ class MantisEverydayRunner:
                 should_verify = (
                     self.verify_clicks
                     and not dry_run
+                    and not preview_only
                     and not is_destructive
                     and not is_static_dry_run
                 )
@@ -1521,14 +1811,19 @@ class MantisEverydayRunner:
                     )
 
                 t_clk0 = time.perf_counter()
-                backend.click_at(x_pt, y_pt, button=step.button, clicks=step.clicks)
+                if not preview_only:
+                    backend.click_at(x_pt, y_pt, button=step.button, clicks=step.clicks)
                 click_inject_ms += (time.perf_counter() - t_clk0) * 1000.0
                 _after_live_mutation(include_menus=False)
-                if self.on_click_callback is not None:
-                    try:
-                        self.on_click_callback(x_pt, y_pt, grounding_source)
-                    except Exception:
-                        pass
+                self._emit_action_visual(
+                    x_pt,
+                    y_pt,
+                    grounding_source,
+                    kind=step.kind,
+                    target=target,
+                    text=step.text or "",
+                    preview_only=preview_only,
+                )
 
                 # Closed-loop post-click verification + 1 automatic fallback retry
                 if should_verify and before_img is not None and before_region is not None:
@@ -1628,7 +1923,10 @@ class MantisEverydayRunner:
                     )
                     overlay_str = str(out_overlay)
 
-                detail = f"click {target!r} [{grounding_source}] @ pt=({x_pt:.1f}, {y_pt:.1f})"
+                detail = (
+                    f"{'preview ' if preview_only else ''}click {target!r} [{grounding_source}] "
+                    f"@ pt=({x_pt:.1f}, {y_pt:.1f})"
+                )
                 if retried:
                     detail += f" (retried -> verified={verified})"
 
@@ -1660,9 +1958,13 @@ class MantisEverydayRunner:
                             retried=retried,
                             retry_source=retry_source,
                         )
-                    backend.press_hotkey(["cmd", "a"])
-                    backend.type_text(value)
-                    detail = f"fill_field {target!r} [{grounding_source}] -> {self.profile.mask_text(value)!r}"
+                    if not preview_only:
+                        backend.press_hotkey(["cmd", "a"])
+                        backend.type_text(value)
+                    detail = (
+                        f"{'preview ' if preview_only else ''}fill_field {target!r} "
+                        f"[{grounding_source}] -> {self.profile.mask_text(value)!r}"
+                    )
 
                 dur = round((time.perf_counter() - t0) * 1000.0, 2)
                 step_timings: dict[str, float] = {
