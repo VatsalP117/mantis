@@ -32,7 +32,7 @@ from mantis.mlx.router_runtime import MantisMLXRouter
 from mantis.mlx.runtime import MantisMLXPointer
 from mantis.runner.ax_grounding import get_live_ax_cache
 from mantis.runner.cli import _resolve_default_bundle
-from mantis.runner.executor import MantisEverydayRunner
+from mantis.runner.executor import MantisEverydayRunner, TaskExecutionReport
 from mantis.runner.hotkey_tap import GlobalHotkeyTap, KEYCODE_RIGHT_OPTION
 from mantis.runner.macos_os import (
     LiveMacOSBackend,
@@ -42,7 +42,18 @@ from mantis.runner.macos_os import (
 )
 from mantis.runner.planner import ActionStep, RulePlanner
 from mantis.runner.profile import DEFAULT_PROFILE_PATH, UserProfile
-from mantis.runner.voice import DEFAULT_STT_MODEL, LocalMLXTranscriber, MicRecorder
+from mantis.runner.safety import (
+    DEFAULT_APP_POLICIES_PATH,
+    AppPolicyStore,
+    AppTrustPolicy,
+)
+from mantis.runner.voice import (
+    DEFAULT_STT_MODEL,
+    LocalMLXTranscriber,
+    MicRecorder,
+    STTBackend,
+    create_transcriber,
+)
 
 TRACE_LOG_PATH = Path("/tmp/mantis_voice_trace.log")
 
@@ -201,41 +212,278 @@ def compute_reticle_geometry(
     }
 
 
+def format_pill_status(
+    state: str,
+    *,
+    app_name: str | None = None,
+    detail: str = "",
+    latency_ms: float | None = None,
+) -> str:
+    """Format compact Skyfall-style bottom-pill copy with optional target-app chip & latency."""
+    app_chip = (app_name or "").strip()[:18]
+    clean_detail = (detail or "").strip()
+    parts: list[str] = []
+
+    if state == "listening":
+        parts.append("Listening")
+        if app_chip:
+            parts.append(app_chip)
+        return " · ".join(parts)
+    if state == "thinking":
+        parts.append("Thinking")
+        if app_chip:
+            parts.append(app_chip)
+        return " · ".join(parts)
+    if state == "preview":
+        parts.append("👁 Preview")
+        if app_chip:
+            parts.append(app_chip)
+        if clean_detail:
+            parts.append(clean_detail[:22])
+        return " · ".join(parts)
+    if state == "done":
+        parts.append("✓ Done" if not clean_detail else f"✓ {clean_detail[:24]}")
+        if app_chip:
+            parts.append(app_chip)
+        if latency_ms is not None:
+            parts.append(f"{latency_ms:.0f} ms")
+        return " · ".join(parts)
+    if state == "answer":
+        parts.append("Answer")
+        if app_chip:
+            parts.append(app_chip)
+        if latency_ms is not None:
+            parts.append(f"{latency_ms:.0f} ms")
+        return " · ".join(parts)
+    if state == "ask":
+        parts.append("Clarify")
+        if app_chip:
+            parts.append(app_chip)
+        return " · ".join(parts)
+    if state == "blocked":
+        parts.append("Paused")
+        if app_chip:
+            parts.append(app_chip)
+        return " · ".join(parts)
+
+    base = clean_detail or state.capitalize()
+    if app_chip:
+        return f"{base[:26]} · {app_chip}"
+    return base[:44]
+
+
+def format_action_tag(
+    kind: str,
+    *,
+    target: str = "",
+    text: str = "",
+    keys: tuple[str, ...] = (),
+    preview_only: bool = False,
+) -> str:
+    """Format concise floating action tooltip beside the click reticle (`type \"pizza ovens\"`)."""
+    prefix = "preview " if preview_only else ""
+    if kind == "type" and text:
+        return f'{prefix}type "{text.strip()[:22]}"'
+    if kind == "fill_field" and target:
+        return f'{prefix}fill "{target.strip()[:22]}"'
+    if kind == "hotkey" and keys:
+        return f"{prefix}press {'+'.join(k.capitalize() for k in keys)}"
+    if target:
+        return f'{prefix}{kind} "{target.strip()[:22]}"'
+    return f"{prefix}{kind}".strip()
+
+
+def compute_answer_card_geometry(
+    pill_x: float,
+    pill_y: float,
+    pill_w: float,
+    pill_h: float,
+    *,
+    card_width: float = 380.0,
+    card_height: float = 136.0,
+    gap: float = 12.0,
+    screen_frame: tuple[float, float, float, float] | None = None,
+) -> dict[str, float]:
+    """Position the non-activating Answer/Step Card cleanly above the bottom voice pill."""
+    card_x = float(pill_x) + (float(pill_w) - float(card_width)) / 2.0
+    card_y = float(pill_y) + float(pill_h) + float(gap)
+    if screen_frame is not None:
+        sx, sy, sw, sh = screen_frame
+        margin = 12.0
+        card_x = max(sx + margin, min(card_x, sx + sw - card_width - margin))
+        card_y = max(sy + margin, min(card_y, sy + sh - card_height - margin))
+    return {
+        "x": round(card_x, 2),
+        "y": round(card_y, 2),
+        "w": float(card_width),
+        "h": float(card_height),
+    }
+
+
+def build_answer_card_state(
+    report: TaskExecutionReport,
+    *,
+    frontmost_app: str | None = None,
+) -> dict[str, Any]:
+    """Derive floating Answer / Step Card view-model from a `TaskExecutionReport`."""
+    app_chip = (frontmost_app or report.frontmost_app or "").strip()
+    steps = report.steps
+    if not steps:
+        return {
+            "visible": False,
+            "kind": "done",
+            "title": "Done",
+            "body": "",
+            "app_chip": app_chip,
+            "can_undo": False,
+            "can_stop": False,
+            "auto_hide_s": 2.5,
+        }
+
+    last = steps[-1]
+    if last.kind == "answer":
+        return {
+            "visible": True,
+            "kind": "answer",
+            "title": f"Answer · {app_chip}" if app_chip else "Answer",
+            "body": last.detail,
+            "app_chip": app_chip,
+            "can_undo": False,
+            "can_stop": False,
+            "auto_hide_s": 8.0,
+        }
+    if last.kind == "ask" or last.status == "needs_clarification":
+        return {
+            "visible": True,
+            "kind": "ask",
+            "title": f"Need Clarification · {app_chip}" if app_chip else "Need Clarification",
+            "body": last.detail,
+            "app_chip": app_chip,
+            "can_undo": False,
+            "can_stop": False,
+            "auto_hide_s": 6.0,
+        }
+    if last.kind == "decline" or last.status == "declined":
+        return {
+            "visible": True,
+            "kind": "decline",
+            "title": f"Declined · {app_chip}" if app_chip else "Declined",
+            "body": last.detail,
+            "app_chip": app_chip,
+            "can_undo": False,
+            "can_stop": False,
+            "auto_hide_s": 5.0,
+        }
+    if last.status == "blocked":
+        return {
+            "visible": True,
+            "kind": "blocked",
+            "title": f"Safety Pause · {app_chip}" if app_chip else "Safety Pause",
+            "body": last.detail,
+            "app_chip": app_chip,
+            "can_undo": False,
+            "can_stop": False,
+            "auto_hide_s": 6.0,
+        }
+    if last.status == "preview":
+        return {
+            "visible": True,
+            "kind": "preview",
+            "title": f"Just Show Me · {app_chip}" if app_chip else "Just Show Me",
+            "body": last.detail,
+            "app_chip": app_chip,
+            "can_undo": False,
+            "can_stop": False,
+            "auto_hide_s": 4.0,
+        }
+
+    # Show compact summary card for multi-step completions or live undoable actions
+    mutated = any(
+        s.status == "ok" and s.kind in ("click", "type", "fill_field", "hotkey", "contextual_search")
+        for s in steps
+    )
+    if len(steps) > 1 or (mutated and not report.dry_run):
+        lines = [f"{i + 1}. {s.detail[:64]}" for i, s in enumerate(steps[-3:])]
+        return {
+            "visible": True,
+            "kind": "done" if report.succeeded else "error",
+            "title": (
+                f"Done ({len(steps)} steps) · {app_chip}"
+                if len(steps) > 1 and app_chip
+                else (f"Done · {app_chip}" if app_chip else "Done")
+            ),
+            "body": "\n".join(lines),
+            "app_chip": app_chip,
+            "can_undo": mutated and not report.dry_run,
+            "can_stop": False,
+            "auto_hide_s": 4.2,
+        }
+
+    return {
+        "visible": False,
+        "kind": "done",
+        "title": "Done",
+        "body": last.detail,
+        "app_chip": app_chip,
+        "can_undo": False,
+        "can_stop": False,
+        "auto_hide_s": 2.0,
+    }
+
+
 def reticle_style_for_mode(
     mode: str,
     source: str = "mlx_visual",
     target: str = "",
+    action_tag: str = "",
 ) -> dict[str, Any]:
-    """Return RGBA styling and badge copy for normal strike vs destructive confirm reticles."""
+    """Return RGBA styling and badge copy for normal strike, preview, action-tag, or destructive reticles."""
     if mode == "destructive":
         label = f"⚠ Confirm: {target[:22]}" if target else "⚠ Confirm Action"
         return {
             "border_rgba": (0.96, 0.28, 0.25, 0.96),
             "fill_rgba": (0.96, 0.28, 0.25, 0.22),
             "crosshair_rgba": (0.98, 0.72, 0.22, 0.95),
+            "badge_bg_rgba": (0.80, 0.14, 0.14, 0.92),
             "border_width": 3.5,
             "badge_text": label,
             "show_badge": True,
             "auto_hide_s": None,
         }
-    if source.startswith("ax"):
+    if mode == "preview":
+        label = action_tag[:28] if action_tag else (f"👁 Preview: {target[:20]}" if target else "👁 Preview")
+        return {
+            "border_rgba": (0.62, 0.45, 0.98, 0.96),
+            "fill_rgba": (0.62, 0.45, 0.98, 0.20),
+            "crosshair_rgba": (0.76, 0.64, 1.00, 0.92),
+            "badge_bg_rgba": (0.34, 0.20, 0.74, 0.94),
+            "border_width": 3.2,
+            "badge_text": label,
+            "show_badge": True,
+            "auto_hide_s": 2.2,
+        }
+    has_tag = bool(action_tag.strip())
+    tag_text = action_tag.strip()[:28] if has_tag else ""
+    if source.startswith("ax") or source.startswith("router:"):
         return {
             "border_rgba": (0.06, 0.73, 0.51, 0.92),
             "fill_rgba": (0.06, 0.73, 0.51, 0.16),
             "crosshair_rgba": (0.06, 0.73, 0.51, 0.85),
+            "badge_bg_rgba": (0.08, 0.10, 0.13, 0.92),
             "border_width": 3.0,
-            "badge_text": "",
-            "show_badge": False,
-            "auto_hide_s": 0.45,
+            "badge_text": tag_text,
+            "show_badge": has_tag,
+            "auto_hide_s": 0.95 if has_tag else 0.45,
         }
     return {
         "border_rgba": (0.22, 0.74, 0.97, 0.95),
         "fill_rgba": (0.22, 0.74, 0.97, 0.18),
         "crosshair_rgba": (0.22, 0.74, 0.97, 0.88),
+        "badge_bg_rgba": (0.08, 0.10, 0.13, 0.92),
         "border_width": 3.0,
-        "badge_text": "",
-        "show_badge": False,
-        "auto_hide_s": 0.45,
+        "badge_text": tag_text,
+        "show_badge": has_tag,
+        "auto_hide_s": 0.95 if has_tag else 0.45,
     }
 
 
@@ -253,6 +501,9 @@ def run_menubar_app(
     bundle_dir: Path | None = None,
     profile_path: Path = DEFAULT_PROFILE_PATH,
     stt_model: str = DEFAULT_STT_MODEL,
+    stt_backend: str = "whisper_mlx",
+    parakeet_dir: Path | None = None,
+    policies_path: Path = DEFAULT_APP_POLICIES_PATH,
     start_live: bool = True,
     trigger_keycode: int = KEYCODE_RIGHT_OPTION,
 ) -> int:
@@ -295,13 +546,16 @@ def run_menubar_app(
             self.profile_path: Path = cfg["profile_path"]
             self.overlay_dir: Path = cfg["overlay_dir"]
             self.stt_model_id: str = cfg["stt_model"]
+            self.stt_backend: str = str(cfg.get("stt_backend", "whisper_mlx"))
+            self.parakeet_dir: Path | None = cfg.get("parakeet_dir")
+            self.policy_store = AppPolicyStore(cfg.get("policies_path", DEFAULT_APP_POLICIES_PATH))
             self.trigger_keycode: int = int(cfg["trigger_keycode"])
             self.live_mode: bool = bool(cfg["start_live"])
             self._user_set_dry_run: bool = False
 
             self.pointer: MantisMLXPointer | None = None
             self.router: MantisMLXRouter | None = None
-            self.transcriber: LocalMLXTranscriber | None = None
+            self.transcriber: STTBackend | None = None
             self.runner: MantisEverydayRunner | None = None
             self.recorder = MicRecorder()
             self.hotkey_tap: GlobalHotkeyTap | None = None
@@ -313,10 +567,15 @@ def run_menubar_app(
             self.last_status: str = "Starting Mantis..."
             self.last_transcript: str = ""
             self.last_total_ms: float = 0.0
+            self._last_front_app: str = ""
+            self._last_front_bundle_id: str | None = None
 
             self._confirm_event = threading.Event()
             self._confirm_result: bool = False
             self._pending_confirm: dict[str, Any] | None = None
+            self._perm_prompt_event = threading.Event()
+            self._perm_prompt_result: AppTrustPolicy | None = None
+            self._pending_perm_prompt: dict[str, Any] | None = None
             self._abort_event = threading.Event()
             self._mlx_lock = threading.RLock()
             self._os_backend = LiveMacOSBackend()
@@ -331,6 +590,7 @@ def run_menubar_app(
             self._status_menu_item = None
             self._perm_menu_item = None
             self._live_menu_item = None
+            self._trust_menu_item = None
 
             # Sleek invisible-by-default bottom voice pill
             self._voice_pill = None
@@ -339,6 +599,14 @@ def run_menubar_app(
             self._pill_bars: list[Any] = []
             self._meter_timer = None
             self._hide_timer = None
+
+            # Non-activating floating Answer / Step Card above the bottom pill
+            self._answer_card = None
+            self._card_title = None
+            self._card_body = None
+            self._card_stop_btn = None
+            self._card_undo_btn = None
+            self._card_hide_timer = None
 
             # Compact Cmd+Shift+M text pill backup
             self._text_pill = None
@@ -362,6 +630,7 @@ def run_menubar_app(
                 AppKit.NSApp.setActivationPolicy_(AppKit.NSApplicationActivationPolicyAccessory)
                 self._build_status_bar()
                 self._build_voice_pill()
+                self._build_answer_card()
                 self._build_text_pill()
                 self._build_reticle_panel()
 
@@ -501,6 +770,24 @@ def run_menubar_app(
             self._live_menu_item.setTarget_(self)
             menu.addItem_(self._live_menu_item)
 
+            # Per-app trust policy submenu
+            trust_root = AppKit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+                "App Trust Policies", None, ""
+            )
+            trust_sub = AppKit.NSMenu.alloc().init()
+            for title, action in (
+                ("Always Allow Active App", "trustAlwaysAllowActiveApp:"),
+                ("Just Show Me (Preview) Active App", "trustShowOnlyActiveApp:"),
+                ("Ask Before Acting on Active App", "trustAskActiveApp:"),
+                ("Reset All App Trust Policies", "trustResetAll:"),
+            ):
+                it = AppKit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(title, action, "")
+                it.setTarget_(self)
+                trust_sub.addItem_(it)
+            trust_root.setSubmenu_(trust_sub)
+            self._trust_menu_item = trust_root
+            menu.addItem_(trust_root)
+
             menu.addItem_(AppKit.NSMenuItem.separatorItem())
 
             quit_item = AppKit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
@@ -591,6 +878,147 @@ def run_menubar_app(
             self._pill_dot = dot
             self._pill_label = lbl
             self._pill_bars = bars
+
+        def _build_answer_card(self) -> None:
+            card_w, card_h = 380.0, 136.0
+            style = (
+                AppKit.NSWindowStyleMaskBorderless
+                | AppKit.NSWindowStyleMaskNonactivatingPanel
+            )
+            card = AppKit.NSPanel.alloc().initWithContentRect_styleMask_backing_defer_(
+                Foundation.NSMakeRect(0, 0, card_w, card_h),
+                style,
+                AppKit.NSBackingStoreBuffered,
+                False,
+            )
+            card.setOpaque_(False)
+            card.setBackgroundColor_(AppKit.NSColor.clearColor())
+            card.setHasShadow_(True)
+            card.setHidesOnDeactivate_(False)
+            card.setBecomesKeyOnlyIfNeeded_(True)
+            card.setLevel_(AppKit.NSStatusWindowLevel)
+            apply_screenshot_exclusion(card, AppKit)
+            card.setCollectionBehavior_(
+                AppKit.NSWindowCollectionBehaviorCanJoinAllSpaces
+                | AppKit.NSWindowCollectionBehaviorFullScreenAuxiliary
+                | AppKit.NSWindowCollectionBehaviorStationary
+            )
+
+            bg = AppKit.NSView.alloc().initWithFrame_(Foundation.NSMakeRect(0, 0, card_w, card_h))
+            bg.setWantsLayer_(True)
+            layer = bg.layer()
+            layer.setCornerRadius_(16.0)
+            layer.setBackgroundColor_(
+                AppKit.NSColor.colorWithCalibratedRed_green_blue_alpha_(0.08, 0.09, 0.12, 0.94).CGColor()
+            )
+            layer.setBorderWidth_(1.0)
+            layer.setBorderColor_(
+                AppKit.NSColor.colorWithCalibratedWhite_alpha_(1.0, 0.16).CGColor()
+            )
+
+            title = AppKit.NSTextField.labelWithString_("Mantis")
+            title.setFrame_(Foundation.NSMakeRect(16.0, card_h - 30.0, card_w - 52.0, 18.0))
+            title.setFont_(AppKit.NSFont.systemFontOfSize_weight_(12.0, AppKit.NSFontWeightSemibold))
+            title.setTextColor_(AppKit.NSColor.colorWithCalibratedRed_green_blue_alpha_(0.62, 0.86, 1.0, 1.0))
+            bg.addSubview_(title)
+
+            close_btn = AppKit.NSButton.alloc().initWithFrame_(
+                Foundation.NSMakeRect(card_w - 30.0, card_h - 32.0, 20.0, 20.0)
+            )
+            close_btn.setTitle_("✕")
+            close_btn.setBordered_(False)
+            close_btn.setTarget_(self)
+            close_btn.setAction_("hideAnswerCard:")
+            bg.addSubview_(close_btn)
+
+            body = AppKit.NSTextField.wrappingLabelWithString_("")
+            body.setFrame_(Foundation.NSMakeRect(16.0, 38.0, card_w - 32.0, card_h - 72.0))
+            body.setFont_(AppKit.NSFont.systemFontOfSize_(13.0))
+            body.setTextColor_(AppKit.NSColor.colorWithCalibratedWhite_alpha_(0.95, 1.0))
+            bg.addSubview_(body)
+
+            undo_btn = AppKit.NSButton.alloc().initWithFrame_(Foundation.NSMakeRect(16.0, 8.0, 96.0, 24.0))
+            undo_btn.setTitle_("Undo (⌘Z)")
+            undo_btn.setBezelStyle_(AppKit.NSBezelStyleRounded)
+            undo_btn.setTarget_(self)
+            undo_btn.setAction_("handleCardUndo:")
+            undo_btn.setHidden_(True)
+            bg.addSubview_(undo_btn)
+
+            stop_btn = AppKit.NSButton.alloc().initWithFrame_(Foundation.NSMakeRect(120.0, 8.0, 92.0, 24.0))
+            stop_btn.setTitle_("Stop (Esc)")
+            stop_btn.setBezelStyle_(AppKit.NSBezelStyleRounded)
+            stop_btn.setTarget_(self)
+            stop_btn.setAction_("handleCardStop:")
+            stop_btn.setHidden_(True)
+            bg.addSubview_(stop_btn)
+
+            card.setContentView_(bg)
+            card.orderOut_(None)
+            self._answer_card = card
+            self._card_title = title
+            self._card_body = body
+            self._card_undo_btn = undo_btn
+            self._card_stop_btn = stop_btn
+
+        def showAnswerCard_(self, state: dict[str, Any]) -> None:
+            if self._card_hide_timer is not None:
+                self._card_hide_timer.invalidate()
+                self._card_hide_timer = None
+            if self._answer_card is None or not state.get("visible", False):
+                return
+            self._position_voice_pill_on_active_screen()
+            if self._voice_pill is not None:
+                pf = self._voice_pill.frame()
+                scr = AppKit.NSScreen.mainScreen()
+                sf = None
+                if scr is not None:
+                    vf = scr.visibleFrame()
+                    sf = (float(vf.origin.x), float(vf.origin.y), float(vf.size.width), float(vf.size.height))
+                geom = compute_answer_card_geometry(
+                    float(pf.origin.x),
+                    float(pf.origin.y),
+                    float(pf.size.width),
+                    float(pf.size.height),
+                    screen_frame=sf,
+                )
+                self._answer_card.setFrameOrigin_(Foundation.NSMakePoint(geom["x"], geom["y"]))
+            if self._card_title is not None:
+                self._card_title.setStringValue_(str(state.get("title", "Mantis")))
+            if self._card_body is not None:
+                self._card_body.setStringValue_(str(state.get("body", ""))[:260])
+            if self._card_undo_btn is not None:
+                self._card_undo_btn.setHidden_(not bool(state.get("can_undo", False)))
+            if self._card_stop_btn is not None:
+                self._card_stop_btn.setHidden_(not bool(state.get("can_stop", False)))
+            self._answer_card.orderFrontRegardless()
+
+            auto_hide = state.get("auto_hide_s")
+            if auto_hide is not None and float(auto_hide) > 0:
+                self._card_hide_timer = (
+                    Foundation.NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
+                        float(auto_hide), self, "hideAnswerCard:", None, False
+                    )
+                )
+
+        def hideAnswerCard_(self, _sender: Any) -> None:
+            if self._card_hide_timer is not None:
+                self._card_hide_timer.invalidate()
+                self._card_hide_timer = None
+            if self._answer_card is not None:
+                self._answer_card.orderOut_(None)
+
+        def handleCardStop_(self, _sender: Any) -> None:
+            self._on_global_esc_abort()
+            self.hideAnswerCard_(None)
+
+        def handleCardUndo_(self, _sender: Any) -> None:
+            self.hideAnswerCard_(None)
+            try:
+                self._os_backend.press_hotkey(["cmd", "z"])
+                self._show_pill("↶ Undid last action", dot_color="blue", auto_hide_s=1.4)
+            except Exception as exc:
+                self._show_pill(f"Undo failed: {exc}", dot_color="red", auto_hide_s=2.0)
 
         def _build_reticle_panel(self) -> None:
             panel_w, panel_h, ring_size = 220.0, 84.0, 48.0
@@ -687,6 +1115,7 @@ def run_menubar_app(
             y_pt = float(payload.get("y_pt", 0.0))
             source = str(payload.get("source", "mlx_visual"))
             target = str(payload.get("target", ""))
+            action_tag = str(payload.get("action_tag", ""))
             screens = AppKit.NSScreen.screens()
             primary_h = float(screens[0].frame().size.height) if screens else 900.0
             geom = compute_reticle_geometry(
@@ -697,10 +1126,11 @@ def run_menubar_app(
                 panel_width=220.0,
                 panel_height=84.0,
             )
-            st = reticle_style_for_mode(mode, source=source, target=target)
+            st = reticle_style_for_mode(mode, source=source, target=target, action_tag=action_tag)
             br, bg, bb, ba = st["border_rgba"]
             fr, fg, fb, fa = st["fill_rgba"]
             cr, cg, cb, ca = st["crosshair_rgba"]
+            tr, tg, tb, ta = st.get("badge_bg_rgba", (0.80, 0.14, 0.14, 0.92))
 
             layer = self._reticle_ring.layer()
             layer.setBorderWidth_(float(st["border_width"]))
@@ -716,6 +1146,9 @@ def run_menubar_app(
             if self._reticle_v_line is not None:
                 self._reticle_v_line.layer().setBackgroundColor_(cross_cg)
             if self._reticle_badge is not None:
+                self._reticle_badge.layer().setBackgroundColor_(
+                    AppKit.NSColor.colorWithRed_green_blue_alpha_(tr, tg, tb, ta).CGColor()
+                )
                 self._reticle_badge.setStringValue_(str(st["badge_text"]))
                 self._reticle_badge.setHidden_(not bool(st["show_badge"]))
 
@@ -736,7 +1169,8 @@ def run_menubar_app(
                 )
 
         def flashClickReticle_(self, payload: dict[str, Any]) -> None:
-            self._render_reticle(payload, mode="strike")
+            mode = "preview" if payload.get("preview_only") else "strike"
+            self._render_reticle(payload, mode=mode)
 
         def showDestructiveReticle_(self, payload: dict[str, Any]) -> None:
             self._render_reticle(payload, mode="destructive")
@@ -902,8 +1336,12 @@ def run_menubar_app(
 
         def _load_models_bg(self) -> None:
             try:
-                # 1. Load tiny 150 MB local MLX Whisper first (~1.5s) so OS voice commands work fast
-                transcriber = LocalMLXTranscriber(self.stt_model_id)
+                # 1. Load local voice STT backend (default: 150 MB MLX Whisper; optional: sherpa-onnx Parakeet TDT)
+                transcriber = create_transcriber(
+                    backend=self.stt_backend,
+                    model_id=self.stt_model_id,
+                    parakeet_dir=self.parakeet_dir,
+                )
                 transcriber.warmup()
                 self.transcriber = transcriber
                 self.stt_ready = True
@@ -933,10 +1371,40 @@ def run_menubar_app(
                     profile=profile,
                     os_backend=self._os_backend,
                     abort_event=self._abort_event,
+                    policy_store=self.policy_store,
+                    app_permission_fn=self._prompt_app_permission_on_main_thread,
                     on_click_callback=lambda x_pt, y_pt, src: (
                         self.performSelectorOnMainThread_withObject_waitUntilDone_(
                             "flashClickReticle:",
                             {"x_pt": x_pt, "y_pt": y_pt, "source": src},
+                            False,
+                        )
+                    ),
+                    on_action_tag_callback=lambda x_pt, y_pt, tag, src, preview_only: (
+                        self.performSelectorOnMainThread_withObject_waitUntilDone_(
+                            "flashClickReticle:",
+                            {
+                                "x_pt": x_pt,
+                                "y_pt": y_pt,
+                                "source": src,
+                                "action_tag": tag,
+                                "preview_only": preview_only,
+                            },
+                            False,
+                        )
+                    ),
+                    on_step_progress_callback=lambda ev: (
+                        self.performSelectorOnMainThread_withObject_waitUntilDone_(
+                            "showAnswerCard:",
+                            {
+                                "visible": True,
+                                "kind": "progress",
+                                "title": f"Working · {ev.get('app_name') or self._last_front_app}".strip(" ·"),
+                                "body": f"Step {int(ev.get('step_index', 0)) + 1}: {ev.get('detail', '')}",
+                                "can_undo": False,
+                                "can_stop": True,
+                                "auto_hide_s": None,
+                            },
                             False,
                         )
                     ),
@@ -994,9 +1462,16 @@ def run_menubar_app(
                 self._show_pill("Loading local voice model...", dot_color="amber", auto_hide_s=1.2)
                 return
             try:
+                self._last_front_app = self._os_backend.get_frontmost_app() or ""
+                self._last_front_bundle_id = self._os_backend.get_frontmost_bundle_id()
                 self.recorder.start()
                 self._start_meter_timer()
-                self._show_pill("Listening...", dot_color="green", show_bars=True, auto_hide_s=None)
+                self._show_pill(
+                    format_pill_status("listening", app_name=self._last_front_app),
+                    dot_color="green",
+                    show_bars=True,
+                    auto_hide_s=None,
+                )
                 # Speculatively warm AX tree + Quartz capture + Mantis KV-prefix while speaking
                 if self.pointer_ready and self.pointer is not None:
                     self._prewarm.trigger(self.pointer, is_busy_fn=lambda: self.busy)
@@ -1026,7 +1501,12 @@ def run_menubar_app(
                 self.hideVoicePill_(None)
                 return
             self.busy = True
-            self._show_pill("Thinking...", dot_color="amber", show_bars=False, auto_hide_s=None)
+            self._show_pill(
+                format_pill_status("thinking", app_name=self._last_front_app),
+                dot_color="amber",
+                show_bars=False,
+                auto_hide_s=None,
+            )
             threading.Thread(target=self._transcribe_and_execute_bg, args=(audio,), daemon=True).start()
 
         def _transcribe_and_execute_bg(self, audio: Any) -> None:
@@ -1182,25 +1662,46 @@ def run_menubar_app(
                     )
 
             total_ms = round((time.perf_counter() - t_all0) * 1000.0, 0)
+            front_app = rep.frontmost_app or self._last_front_app
             _trace(
-                f"exec cmd={cmd!r} live={self.live_mode} ok={rep.succeeded} "
+                f"exec cmd={cmd!r} app={front_app!r} live={self.live_mode} ok={rep.succeeded} "
                 f"ms={total_ms} steps={[(s.kind, s.status, s.grounding_source, s.detail) for s in rep.steps]}"
             )
             self.last_total_ms = total_ms
-            if rep.succeeded:
-                prefix = "✓" if self.live_mode else "Dry-Run:"
-                pill_text = f"{prefix} {cmd[:28]} · {total_ms:.0f} ms"
-                self.last_status = pill_text
-                color = "green" if self.live_mode else "amber"
+            card_state = build_answer_card_state(rep, frontmost_app=front_app)
+            last_step = rep.steps[-1] if rep.steps else None
+            if last_step is not None and last_step.kind == "answer":
+                pill_text = format_pill_status("answer", app_name=front_app, latency_ms=total_ms)
+                color = "blue"
+            elif last_step is not None and last_step.status == "preview":
+                pill_text = format_pill_status("preview", app_name=front_app, detail=cmd)
+                color = "blue"
+            elif rep.succeeded:
+                if self.live_mode:
+                    pill_text = format_pill_status("done", app_name=front_app, detail=cmd, latency_ms=total_ms)
+                    color = "green"
+                else:
+                    pill_text = f"Dry-Run · {front_app or 'App'} · {total_ms:.0f} ms"
+                    color = "amber"
+            elif last_step is not None and last_step.status == "blocked":
+                pill_text = format_pill_status("blocked", app_name=front_app)
+                color = "amber"
+            elif last_step is not None and last_step.kind == "ask":
+                pill_text = format_pill_status("ask", app_name=front_app)
+                color = "amber"
             else:
-                reason = rep.steps[-1].detail if rep.steps else "Stopped"
+                reason = last_step.detail if last_step else "Stopped"
                 pill_text = f"✗ {reason[:42]}"
-                self.last_status = pill_text
                 color = "red"
 
+            self.last_status = pill_text
             self.performSelectorOnMainThread_withObject_waitUntilDone_(
                 "showResultPill:", {"text": pill_text, "color": color}, False
             )
+            if card_state.get("visible"):
+                self.performSelectorOnMainThread_withObject_waitUntilDone_(
+                    "showAnswerCard:", card_state, False
+                )
 
             if not self.live_mode:
                 overlays = [s.overlay_path for s in rep.steps if s.overlay_path]
@@ -1295,6 +1796,72 @@ def run_menubar_app(
                 self._show_pill("Enable Mantis under Screen Recording", dot_color="amber", auto_hide_s=3.5)
             self._sync_menu_and_telemetry()
 
+        def trustAlwaysAllowActiveApp_(self, _sender: Any) -> None:
+            app = self._last_front_app or self._os_backend.get_frontmost_app()
+            bid = self._last_front_bundle_id or self._os_backend.get_frontmost_bundle_id()
+            if app or bid:
+                self.policy_store.set_policy("always_allow", app_name=app, bundle_id=bid)
+                self._show_pill(f"Always Allow · {app or bid}", dot_color="green", auto_hide_s=1.8)
+
+        def trustShowOnlyActiveApp_(self, _sender: Any) -> None:
+            app = self._last_front_app or self._os_backend.get_frontmost_app()
+            bid = self._last_front_bundle_id or self._os_backend.get_frontmost_bundle_id()
+            if app or bid:
+                self.policy_store.set_policy("show_only", app_name=app, bundle_id=bid)
+                self._show_pill(f"Just Show Me · {app or bid}", dot_color="blue", auto_hide_s=1.8)
+
+        def trustAskActiveApp_(self, _sender: Any) -> None:
+            app = self._last_front_app or self._os_backend.get_frontmost_app()
+            bid = self._last_front_bundle_id or self._os_backend.get_frontmost_bundle_id()
+            if app or bid:
+                self.policy_store.set_policy("ask", app_name=app, bundle_id=bid)
+                self._show_pill(f"Ask First · {app or bid}", dot_color="amber", auto_hide_s=1.8)
+
+        def trustResetAll_(self, _sender: Any) -> None:
+            self.policy_store.reset_all()
+            self._show_pill("Reset all app trust policies", dot_color="amber", auto_hide_s=1.8)
+
+        def _prompt_app_permission_on_main_thread(
+            self, app_name: str, bundle_id: str | None, intent: str
+        ) -> AppTrustPolicy | None:
+            self._pending_perm_prompt = {
+                "app_name": app_name,
+                "bundle_id": bundle_id,
+                "intent": intent,
+            }
+            self._perm_prompt_event.clear()
+            self.performSelectorOnMainThread_withObject_waitUntilDone_(
+                "showAppPermissionAlert:", None, False
+            )
+            self._perm_prompt_event.wait()
+            return self._perm_prompt_result
+
+        def showAppPermissionAlert_(self, _sender: Any) -> None:
+            payload = self._pending_perm_prompt or {}
+            app_name = str(payload.get("app_name") or "this app")
+            intent = str(payload.get("intent") or "")
+            alert = AppKit.NSAlert.alloc().init()
+            alert.setMessageText_(f"Allow Mantis to control {app_name}?")
+            alert.setInformativeText_(
+                f"Command: “{intent[:100]}”\n\n"
+                "Choose whether Mantis can act in this app, preview clicks only, or always allow."
+            )
+            alert.addButtonWithTitle_("Allow Once")
+            alert.addButtonWithTitle_("Always Allow")
+            alert.addButtonWithTitle_("Just Show Me")
+            alert.addButtonWithTitle_("Cancel")
+            AppKit.NSApp.activateIgnoringOtherApps_(True)
+            resp = alert.runModal()
+            if resp == AppKit.NSAlertFirstButtonReturn:
+                self._perm_prompt_result = "allow_once"
+            elif resp == AppKit.NSAlertSecondButtonReturn:
+                self._perm_prompt_result = "always_allow"
+            elif resp == AppKit.NSAlertThirdButtonReturn:
+                self._perm_prompt_result = "show_only"
+            else:
+                self._perm_prompt_result = None
+            self._perm_prompt_event.set()
+
         def quitApp_(self, _sender: Any) -> None:
             if self.hotkey_tap is not None:
                 self.hotkey_tap.stop()
@@ -1332,6 +1899,9 @@ def run_menubar_app(
             "profile_path": profile_path,
             "overlay_dir": overlay_dir,
             "stt_model": stt_model,
+            "stt_backend": stt_backend,
+            "parakeet_dir": parakeet_dir,
+            "policies_path": policies_path,
             "start_live": start_live,
             "trigger_keycode": trigger_keycode,
         }
@@ -1345,13 +1915,17 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="Launch invisible background Mantis voice + pointer agent")
     p.add_argument("--bundle", type=Path, default=_resolve_default_bundle())
     p.add_argument("--profile", type=Path, default=DEFAULT_PROFILE_PATH)
+    p.add_argument("--stt-backend", type=str, default="whisper_mlx", choices=["whisper_mlx", "parakeet_onnx"])
     p.add_argument("--stt-model", type=str, default=DEFAULT_STT_MODEL)
+    p.add_argument("--parakeet-dir", type=Path, default=None)
     p.add_argument("--dry-run", action="store_true", help="Start in safe dry-run overlay mode")
     args = p.parse_args(argv)
     return run_menubar_app(
         bundle_dir=args.bundle,
         profile_path=args.profile,
         stt_model=args.stt_model,
+        stt_backend=args.stt_backend,
+        parakeet_dir=args.parakeet_dir,
         start_live=not args.dry_run,
     )
 

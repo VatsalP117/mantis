@@ -243,6 +243,18 @@ class LiveMacOSBackend:
         except Exception:
             return None
 
+    def get_frontmost_bundle_id(self) -> str | None:
+        try:
+            import AppKit  # type: ignore[import-not-found]
+
+            app = AppKit.NSWorkspace.sharedWorkspace().frontmostApplication()
+            if app is None:
+                return None
+            bid = app.bundleIdentifier()
+            return str(bid) if bid else None
+        except Exception:
+            return None
+
     def _capture_full_display_in_memory(self) -> tuple[Image.Image, ScreenRegion] | None:
         import Quartz  # type: ignore[import-not-found]
 

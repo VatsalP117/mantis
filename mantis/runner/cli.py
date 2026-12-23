@@ -20,11 +20,14 @@ from PIL import Image
 from mantis.mlx.runtime import CoarseToFineMode, MantisMLXPointer
 from mantis.runner.executor import MantisEverydayRunner, TaskExecutionReport
 from mantis.runner.macos_os import check_macos_permissions, request_macos_permissions
+from mantis.runner.mcp_server import MantisMCPServer, _default_macos_mcp_confirm
 from mantis.runner.planner import ActionStep, MLXLocalPlanner, RulePlanner
 from mantis.runner.profile import DEFAULT_PROFILE_PATH, UserProfile
+from mantis.runner.voice import DEFAULT_STT_MODEL
 
 DEFAULT_V3_BUNDLE_DIR = Path("artifacts/phase8/mantis-v3-qwen3.5-0.8b-6bit")
 FALLBACK_V3_BUNDLE_DIR = Path("artifacts/phase8/mantis-v3-qwen3.5-0.8b-4bit")
+DEFAULT_ROUTER_BUNDLE_DIR = Path("artifacts/phase10/mantis-router-qwen3.5-0.8b-4bit")
 DEFAULT_V2_BUNDLE_DIR = Path("artifacts/phase6b/mantis-v2-qwen3.5-0.8b-6bit")
 FALLBACK_V2_BUNDLE_DIR = Path("artifacts/phase6b/mantis-v2-qwen3.5-0.8b-4bit")
 DEFAULT_BUNDLE_DIR = Path("artifacts/phase5/mantis-qwen3.5-0.8b-6bit")
@@ -89,9 +92,31 @@ def _resolve_default_bundle() -> Path:
     return DEFAULT_V3_BUNDLE_DIR
 
 
+def _resolve_default_router_bundle() -> Path | None:
+    if (DEFAULT_ROUTER_BUNDLE_DIR / "mantis_router_manifest.json").is_file():
+        return DEFAULT_ROUTER_BUNDLE_DIR
+    return None
+
+
 def _build_runner(args: argparse.Namespace) -> tuple[MantisMLXPointer, MantisEverydayRunner]:
-    pointer = MantisMLXPointer(args.bundle)
+    import threading
+
+    mlx_lock = threading.RLock()
+    pointer = MantisMLXPointer(args.bundle, mlx_lock=mlx_lock)
     pointer.warmup()
+
+    router = None
+    router_dir = getattr(args, "router_bundle", None)
+    if not getattr(args, "no_router", False):
+        resolved_router = Path(router_dir) if router_dir else _resolve_default_router_bundle()
+        if resolved_router is not None and (resolved_router / "mantis_router_manifest.json").is_file():
+            try:
+                from mantis.mlx.router_runtime import MantisMLXRouter
+
+                router = MantisMLXRouter(resolved_router, mlx_lock=mlx_lock)
+                router.warmup()
+            except Exception:
+                router = None
 
     if getattr(args, "planner", "rule") == "mlx":
         planner = MLXLocalPlanner(model_id=args.planner_model)
@@ -102,6 +127,7 @@ def _build_runner(args: argparse.Namespace) -> tuple[MantisMLXPointer, MantisEve
     runner = MantisEverydayRunner(
         pointer=pointer,
         planner=planner,
+        router=router,
         profile=profile,
         allow_sensitive_apps=getattr(args, "allow_sensitive_apps", False),
     )
@@ -132,11 +158,14 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         (bundle / "pointer_head" / "pointer_head.safetensors").is_file()
         or (bundle / "pointer_head.safetensors").is_file()
     )
+    router_dir = _resolve_default_router_bundle()
     report = {
         "metal_available": metal_ok,
         "metal_device": metal_info,
         "bundle_dir": str(bundle),
         "bundle_ready": bundle_ok,
+        "router_bundle_dir": str(router_dir) if router_dir else None,
+        "router_bundle_ready": router_dir is not None,
         "manifest": json.loads(manifest_path.read_text(encoding="utf-8"))
         if manifest_path.is_file()
         else None,
@@ -167,8 +196,27 @@ def _cmd_app(args: argparse.Namespace) -> int:
     return run_menubar_app(
         bundle_dir=args.bundle,
         profile_path=args.profile,
+        stt_model=getattr(args, "stt_model", DEFAULT_STT_MODEL),
+        stt_backend=getattr(args, "stt_backend", "whisper_mlx"),
+        parakeet_dir=getattr(args, "parakeet_dir", None),
         start_live=not args.dry_run,
     )
+
+
+def _cmd_mcp(args: argparse.Namespace) -> int:
+    runner = None
+    if not getattr(args, "look_only", False) and Path(args.bundle).is_dir():
+        _, runner = _build_runner(args)
+    server = MantisMCPServer(
+        runner=runner,
+        approval_fn=_default_macos_mcp_confirm if getattr(args, "live", False) else None,
+        live_enabled=bool(getattr(args, "live", False)),
+        allow_blocked_apps=bool(getattr(args, "allow_blocked_apps", False)),
+    )
+    sock_path = getattr(args, "socket", None)
+    if sock_path:
+        return server.serve_unix_socket(sock_path)
+    return server.serve_stdio()
 
 
 def _cmd_click(args: argparse.Namespace) -> int:
@@ -260,8 +308,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="Path to local private UserProfile JSON (default ~/.mantis/profile.json)",
     )
     parser.add_argument("--json", action="store_true", help="Emit structured JSON output")
+    parser.add_argument(
+        "--mcp",
+        action="store_true",
+        help="Start Mantis local-only MCP JSON-RPC server over stdio (shortcut for `mantis mcp`)",
+    )
+    parser.add_argument(
+        "--router-bundle",
+        type=Path,
+        default=None,
+        help="Optional path to Phase 10 4-bit MLX semantic AX router bundle",
+    )
+    parser.add_argument("--no-router", action="store_true", help="Disable Phase 10 semantic AX router")
 
-    sub = parser.add_subparsers(dest="command", required=True)
+    sub = parser.add_subparsers(dest="command", required=False)
 
     # doctor
     sub.add_parser("doctor", help="Verify Metal GPU, MLX bundle, and macOS permissions")
@@ -276,6 +336,19 @@ def build_parser() -> argparse.ArgumentParser:
     # app
     p_app = sub.add_parser("app", help="Launch native macOS menu bar app + Cmd+Shift+M floating HUD")
     p_app.add_argument("--dry-run", action="store_true", help="Start in safe dry-run overlay mode")
+    p_app.add_argument("--stt-backend", type=str, default="whisper_mlx", choices=["whisper_mlx", "parakeet_onnx"])
+    p_app.add_argument("--stt-model", type=str, default=DEFAULT_STT_MODEL)
+    p_app.add_argument("--parakeet-dir", type=Path, default=None)
+
+    # mcp
+    p_mcp = sub.add_parser(
+        "mcp",
+        help="Run local-only MCP server (`look` / `act`) over stdio or a private Unix socket",
+    )
+    p_mcp.add_argument("--live", action="store_true", help="Enable human-approved live `act` execution (default: preview-only)")
+    p_mcp.add_argument("--socket", type=Path, default=None, help="Bind a local AF_UNIX socket (0o600) instead of stdio")
+    p_mcp.add_argument("--look-only", action="store_true", help="Expose read-only `look` without loading MLX weights")
+    p_mcp.add_argument("--allow-blocked-apps", action="store_true", help="Override MCP terminal/Settings blocklist")
 
     # click
     p_click = sub.add_parser("click", help="Instant 1-step visual click (~240 ms)")
@@ -320,12 +393,18 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if getattr(args, "mcp", False) and not args.command:
+        return _cmd_mcp(args)
+    if not args.command:
+        parser.error("a command is required (or pass --mcp)")
     if args.command == "doctor":
         return _cmd_doctor(args)
     if args.command == "setup":
         return _cmd_setup(args)
     if args.command == "app":
         return _cmd_app(args)
+    if args.command == "mcp":
+        return _cmd_mcp(args)
     if args.command == "click":
         return _cmd_click(args)
     if args.command == "run":
