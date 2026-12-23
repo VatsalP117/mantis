@@ -14,10 +14,11 @@ from __future__ import annotations
 
 import math
 import re
+import threading
 import time
 from collections import deque
 from dataclasses import dataclass
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 # Apps that lazily build their DOM AX tree only after AXEnhancedUserInterface = True
 ENHANCED_AX_APP_KEYWORDS = (
@@ -148,6 +149,234 @@ class AXMatchResult:
     elapsed_ms: float = 0.0
     candidates: tuple[LiveAXElement, ...] = ()
     ambiguous: bool = False
+
+
+@dataclass(frozen=True)
+class LiveAXMenuItem:
+    """Plain-Python snapshot of one actionable closed-menu `AXMenuBar` leaf item."""
+
+    title: str
+    menu_title: str
+    path: tuple[str, ...]
+    enabled: bool = True
+    shortcut: str = ""
+    ax_ref: Any = None
+
+
+@dataclass(frozen=True)
+class AXMenuMatchResult:
+    """High-confidence match resolved directly from the frontmost app's closed menu bar."""
+
+    item: LiveAXMenuItem
+    confidence: float
+    strategy: str  # "exact_path" | "exact_title" | "tight_title"
+    elapsed_ms: float = 0.0
+    ambiguous: bool = False
+    candidates: tuple[LiveAXMenuItem, ...] = ()
+
+
+# Single-word menu labels that frequently collide with in-page web/app buttons;
+# only match these via closed menus when the user explicitly names the menu or says "menu".
+_AMBIGUOUS_SINGLE_WORD_MENU_LABELS: frozenset[str] = frozenset(
+    {
+        "save",
+        "close",
+        "cancel",
+        "submit",
+        "send",
+        "delete",
+        "remove",
+        "ok",
+        "open",
+        "edit",
+        "view",
+        "help",
+        "file",
+        "window",
+        "back",
+        "forward",
+        "next",
+        "previous",
+        "search",
+        "find",
+        "copy",
+        "paste",
+        "cut",
+        "undo",
+        "redo",
+        "share",
+        "refresh",
+        "reload",
+        "new",
+        "add",
+        "more",
+        "done",
+        "home",
+    }
+)
+
+_MENU_SUFFIX_RE = re.compile(
+    r"\s+(?:menu\s+item|menu\s+option|from\s+(?:the\s+)?menu|in\s+(?:the\s+)?menu|menu)$",
+    re.IGNORECASE,
+)
+
+
+def _norm_menu_text(text: str) -> str:
+    cleaned = (text or "").replace("\u2026", "").replace("...", "")
+    return " ".join(_tokenize(cleaned))
+
+
+def match_ax_menu_item(
+    items: Sequence[LiveAXMenuItem],
+    target: str,
+    *,
+    min_score: float = 0.88,
+) -> AXMenuMatchResult | None:
+    """Match a natural-language command against closed macOS `AXMenuBar` leaf items.
+
+    Requires high precision (`>= min_score`) and guards against hijacking common
+    single-word on-page buttons like "Save" or "Delete" unless the user names the menu.
+    """
+    raw = (target or "").strip().rstrip(".!?;:")
+    if not raw or not items:
+        return None
+
+    explicit_menu_hint = bool(_MENU_SUFFIX_RE.search(raw)) or (">" in raw)
+    cleaned = _LEADING_VERB_RE.sub("", raw).strip()
+    cleaned = _MENU_SUFFIX_RE.sub("", cleaned).strip()
+    q_norm = _norm_menu_text(cleaned)
+    q_tokens = q_norm.split()
+    if not q_tokens or len(q_norm) < 3:
+        return None
+
+    if len(q_tokens) == 1 and q_norm in _AMBIGUOUS_SINGLE_WORD_MENU_LABELS and not explicit_menu_hint:
+        return None
+
+    enabled_items = [it for it in items if it.enabled and it.title.strip()]
+    if not enabled_items:
+        return None
+
+    scored: list[tuple[LiveAXMenuItem, float, str]] = []
+    q_set = set(q_tokens)
+    for it in enabled_items:
+        title_norm = _norm_menu_text(it.title)
+        if not title_norm:
+            continue
+        path_norm = _norm_menu_text(" ".join(it.path)) if it.path else _norm_menu_text(
+            f"{it.menu_title} {it.title}"
+        )
+
+        score = 0.0
+        strategy = ""
+        if path_norm and q_norm == path_norm:
+            score = 0.99
+            strategy = "exact_path"
+        elif q_norm == title_norm:
+            score = 0.98
+            strategy = "exact_title"
+        elif len(q_tokens) >= 2 and q_norm in title_norm:
+            ratio = len(q_norm) / max(len(title_norm), 1)
+            if ratio >= 0.72:
+                score = 0.86 + 0.10 * ratio
+                strategy = "tight_title"
+        elif len(q_tokens) >= 2 and path_norm and q_norm in path_norm:
+            ratio = len(q_norm) / max(len(path_norm), 1)
+            if ratio >= 0.72:
+                score = 0.86 + 0.10 * ratio
+                strategy = "tight_path"
+        elif len(q_tokens) >= 2:
+            t_tokens = set(title_norm.split())
+            if t_tokens and q_set == t_tokens:
+                score = 0.95
+                strategy = "exact_title"
+
+        if score >= min_score:
+            scored.append((it, score, strategy))
+
+    if not scored:
+        return None
+
+    scored.sort(key=lambda pair: (pair[1], -len(pair[0].title)), reverse=True)
+    top_item, top_score, top_strategy = scored[0]
+
+    # Flag ambiguity if another distinct menu item scores nearly as high
+    distinct: list[LiveAXMenuItem] = [top_item]
+    seen_paths = {top_item.path or (top_item.menu_title, top_item.title)}
+    for it, sc, _ in scored[1:]:
+        if (top_score - sc) > 0.05:
+            break
+        key = it.path or (it.menu_title, it.title)
+        if key not in seen_paths:
+            seen_paths.add(key)
+            distinct.append(it)
+    ambiguous = len(distinct) >= 2
+
+    return AXMenuMatchResult(
+        item=top_item,
+        confidence=round(min(0.99, top_score), 3),
+        strategy=top_strategy,
+        ambiguous=ambiguous,
+        candidates=tuple(distinct),
+    )
+
+
+def find_contextual_search_field(elements: Sequence[LiveAXElement]) -> AXMatchResult | None:
+    """Locate an in-page or native in-app search field (excluding browser address/URL bars).
+
+    Used by contextual `"search for <query>"` so searching inside a web app (e.g. a store,
+    docs site, GitHub) or native app (Finder, Notes, Settings) types into its search box
+    instead of blindly opening a new Google tab.
+    """
+    visible = [e for e in elements if e.enabled and _is_valid_visible_frame(e.frame_pt)]
+    if not visible:
+        return None
+    inputs = [e for e in visible if e.role in INPUT_ROLES]
+    if not inputs:
+        return None
+
+    def _is_browser_address_bar(el: LiveAXElement) -> bool:
+        if el.in_web_area:
+            return False
+        low_lbl = f"{el.label} {el.extra_text}".lower()
+        return any(k in low_lbl for k in ("address", "url", "omnibox", "location"))
+
+    # 1. Highest priority: explicit search box inside a web page (`AXWebArea`)
+    web_search = [
+        e
+        for e in inputs
+        if e.in_web_area
+        and (
+            e.role == "AXSearchField"
+            or "search" in e.label.lower()
+            or "search" in e.extra_text.lower()
+            or "find" in e.label.lower()
+            or "filter" in e.label.lower()
+        )
+    ]
+    if web_search:
+        web_search.sort(key=lambda e: (e.frame_pt[1], -e.frame_pt[2]))
+        chosen = web_search[0]
+        cx, cy = chosen.center_pt
+        return AXMatchResult(chosen, cx, cy, 0.96, "contextual_web_search")
+
+    # 2. Native macOS app search field (Finder, Notes, System Settings, Slack, etc.)
+    native_search = [
+        e
+        for e in inputs
+        if not _is_browser_address_bar(e)
+        and (
+            e.role == "AXSearchField"
+            or "search" in e.label.lower()
+            or "search" in e.extra_text.lower()
+        )
+    ]
+    if native_search:
+        native_search.sort(key=lambda e: (e.frame_pt[1], -e.frame_pt[2]))
+        chosen = native_search[0]
+        cx, cy = chosen.center_pt
+        return AXMatchResult(chosen, cx, cy, 0.94, "contextual_app_search")
+
+    return None
 
 
 def _distinct_ambiguous_candidates(
@@ -716,6 +945,503 @@ def get_focused_ax_signature() -> tuple[str, str, str, tuple[float, float, float
         return None
 
 
+def capture_live_ax_menu_items(
+    *,
+    pid: int | None = None,
+    app_name: str | None = None,
+    max_depth: int = 3,
+    time_budget_ms: float = 120.0,
+) -> tuple[list[LiveAXMenuItem], str | None, float]:
+    """Walk the frontmost app's closed `AXMenuBar` and return actionable leaf menu items."""
+    t0 = time.perf_counter()
+    try:
+        import AppKit  # type: ignore[import-not-found]
+        import ApplicationServices  # type: ignore[import-not-found]
+
+        if not bool(ApplicationServices.AXIsProcessTrusted()):
+            return [], app_name, 0.0
+
+        if pid is None:
+            front = AppKit.NSWorkspace.sharedWorkspace().frontmostApplication()
+            if front is None:
+                return [], app_name, 0.0
+            pid = int(front.processIdentifier())
+            app_name = str(front.localizedName() or app_name or "")
+
+        ax_app = ApplicationServices.AXUIElementCreateApplication(pid)
+        menu_bar = _ax_attr(ax_app, "AXMenuBar")
+        if menu_bar is None:
+            return [], app_name, round((time.perf_counter() - t0) * 1000.0, 2)
+
+        top_menus = _ax_attr(menu_bar, "AXChildren") or []
+        budget_s = time_budget_ms / 1000.0
+        items: list[LiveAXMenuItem] = []
+
+        def _walk_menu(menu_el: Any, path_prefix: tuple[str, ...], depth: int) -> None:
+            if depth > max_depth or (time.perf_counter() - t0) >= budget_s:
+                return
+            children = _ax_attr(menu_el, "AXChildren") or []
+            for child in children:
+                if (time.perf_counter() - t0) >= budget_s:
+                    return
+                role = str(_ax_attr(child, "AXRole") or "")
+                if role == "AXMenu":
+                    _walk_menu(child, path_prefix, depth)
+                    continue
+                if role != "AXMenuItem":
+                    continue
+                title = str(_ax_attr(child, "AXTitle") or "").strip()
+                if not title:
+                    continue
+                enabled_raw = _ax_attr(child, "AXEnabled")
+                enabled = True if enabled_raw is None else bool(enabled_raw)
+                sub_kids = _ax_attr(child, "AXChildren") or []
+                sub_menus = [k for k in sub_kids if str(_ax_attr(k, "AXRole") or "") == "AXMenu"]
+                if sub_menus:
+                    if enabled and depth < max_depth:
+                        for sm in sub_menus:
+                            _walk_menu(sm, (*path_prefix, title), depth + 1)
+                    continue
+                shortcut = str(_ax_attr(child, "AXMenuItemCmdChar") or "").strip()
+                items.append(
+                    LiveAXMenuItem(
+                        title=title[:120],
+                        menu_title=path_prefix[0] if path_prefix else "",
+                        path=(*path_prefix, title[:120]),
+                        enabled=enabled,
+                        shortcut=shortcut,
+                        ax_ref=child,
+                    )
+                )
+
+        # Skip index 0 (the macOS Apple menu) so we only index the frontmost app's menus
+        for top in top_menus[1:]:
+            if (time.perf_counter() - t0) >= budget_s:
+                break
+            top_title = str(_ax_attr(top, "AXTitle") or "").strip()
+            if not top_title:
+                continue
+            for sub in _ax_attr(top, "AXChildren") or []:
+                _walk_menu(sub, (top_title,), 1)
+
+        return items, app_name, round((time.perf_counter() - t0) * 1000.0, 2)
+    except Exception:
+        return [], app_name, round((time.perf_counter() - t0) * 1000.0, 2)
+
+
+def perform_ax_menu_press(ax_ref: Any) -> bool:
+    """Invoke a closed macOS menu item directly via `AXPress` without opening the menu."""
+    if ax_ref is None:
+        return False
+    try:
+        import ApplicationServices  # type: ignore[import-not-found]
+
+        err = ApplicationServices.AXUIElementPerformAction(ax_ref, "AXPress")
+        return int(err) == 0
+    except Exception:
+        return False
+
+
+# ---------------------------------------------------------------------------
+# Phase 9: AXObserver-backed live AX + Menu cache (30-70 ms -> <1 ms)
+# ---------------------------------------------------------------------------
+
+_AX_OBSERVER_NOTIFICATIONS: tuple[str, ...] = (
+    "AXFocusedWindowChanged",
+    "AXWindowCreated",
+    "AXUIElementDestroyed",
+    "AXValueChanged",
+    "AXLayoutChanged",
+    "AXTitleChanged",
+    "AXSelectedChildrenChanged",
+    "AXMenuClosed",
+)
+
+
+def _get_frontmost_app_identity() -> tuple[int | None, str | None]:
+    try:
+        import AppKit  # type: ignore[import-not-found]
+
+        front = AppKit.NSWorkspace.sharedWorkspace().frontmostApplication()
+        if front is None:
+            return None, None
+        return int(front.processIdentifier()), str(front.localizedName() or "")
+    except Exception:
+        return None, None
+
+
+def _get_focused_window_key(pid: int) -> tuple[str, tuple[float, float, float, float] | None] | None:
+    """Fast (<0.5 ms) identity of the focused window to detect window switches even before observer fires."""
+    try:
+        import ApplicationServices  # type: ignore[import-not-found]
+
+        if not bool(ApplicationServices.AXIsProcessTrusted()):
+            return None
+        ax_app = ApplicationServices.AXUIElementCreateApplication(pid)
+        win = _ax_attr(ax_app, "AXFocusedWindow")
+        if win is None:
+            return None
+        title = str(_ax_attr(win, "AXTitle") or "")[:120]
+        frame = _ax_frame_pt(win)
+        return (title, frame)
+    except Exception:
+        return None
+
+
+class _MacOSAXObserverWorker:
+    """Dedicated CFRunLoop thread running a native `AXObserver` on the active app PID."""
+
+    def __init__(self, on_change: Callable[[int, str], None]) -> None:
+        self._on_change = on_change
+        self._lock = threading.Lock()
+        self._desired_pid: int | None = None
+        self._attached_pid: int | None = None
+        self._active: bool = False
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._observer: Any = None
+        self._callback_ref: Any = None
+        self._runloop_source: Any = None
+        self._ax_app_ref: Any = None
+
+    @property
+    def active_pid(self) -> int | None:
+        with self._lock:
+            return self._attached_pid if self._active else None
+
+    def ensure_watching(self, pid: int) -> bool:
+        with self._lock:
+            self._desired_pid = int(pid)
+            if self._thread is None or not self._thread.is_alive():
+                self._stop_event.clear()
+                self._thread = threading.Thread(
+                    target=self._run_loop, name="mantis-ax-observer", daemon=True
+                )
+                self._thread.start()
+            return self._active and self._attached_pid == pid
+
+    def stop(self) -> None:
+        self._stop_event.set()
+
+    def _detach_locked(self, rl: Any) -> None:
+        try:
+            import CoreFoundation  # type: ignore[import-not-found]
+
+            if self._runloop_source is not None and rl is not None:
+                CoreFoundation.CFRunLoopRemoveSource(
+                    rl, self._runloop_source, CoreFoundation.kCFRunLoopDefaultMode
+                )
+        except Exception:
+            pass
+        self._observer = None
+        self._callback_ref = None
+        self._runloop_source = None
+        self._ax_app_ref = None
+        self._attached_pid = None
+        self._active = False
+
+    def _attach_pid(self, pid: int, rl: Any) -> bool:
+        try:
+            import ApplicationServices  # type: ignore[import-not-found]
+            import CoreFoundation  # type: ignore[import-not-found]
+            import objc  # type: ignore[import-not-found]
+
+            if not bool(ApplicationServices.AXIsProcessTrusted()):
+                return False
+
+            @objc.callbackFor(ApplicationServices.AXObserverCreate)
+            def _cb(_obs: Any, _elem: Any, notification: Any, _refcon: Any) -> None:
+                try:
+                    self._on_change(pid, str(notification or ""))
+                except Exception:
+                    pass
+
+            err, obs = ApplicationServices.AXObserverCreate(int(pid), _cb, None)
+            if int(err) != 0 or obs is None:
+                return False
+
+            ax_app = ApplicationServices.AXUIElementCreateApplication(int(pid))
+            added_any = False
+            for notif in _AX_OBSERVER_NOTIFICATIONS:
+                e = ApplicationServices.AXObserverAddNotification(obs, ax_app, notif, None)
+                if int(e) == 0:
+                    added_any = True
+            if not added_any:
+                return False
+
+            src = ApplicationServices.AXObserverGetRunLoopSource(obs)
+            if src is None:
+                return False
+
+            CoreFoundation.CFRunLoopAddSource(rl, src, CoreFoundation.kCFRunLoopDefaultMode)
+            # Keep strong Python references while attached to CFRunLoop
+            self._observer = obs
+            self._callback_ref = _cb
+            self._runloop_source = src
+            self._ax_app_ref = ax_app
+            self._attached_pid = int(pid)
+            self._active = True
+            return True
+        except Exception:
+            return False
+
+    def _run_loop(self) -> None:
+        try:
+            import CoreFoundation  # type: ignore[import-not-found]
+
+            rl = CoreFoundation.CFRunLoopGetCurrent()
+            while not self._stop_event.is_set():
+                with self._lock:
+                    target_pid = self._desired_pid
+                    cur_pid = self._attached_pid
+                if target_pid != cur_pid:
+                    with self._lock:
+                        self._detach_locked(rl)
+                        if target_pid is not None:
+                            self._attach_pid(target_pid, rl)
+                CoreFoundation.CFRunLoopRunInMode(
+                    CoreFoundation.kCFRunLoopDefaultMode, 0.08, False
+                )
+            with self._lock:
+                self._detach_locked(rl)
+        except Exception:
+            with self._lock:
+                self._active = False
+
+
+class LiveAXCache:
+    """Observer-backed cache for macOS AX element trees and closed `AXMenuBar` items.
+
+    Slashes repeated live AX walks on unchanged screens from `30–70 ms` down to `<1 ms`
+    while immediately invalidating on `AXObserver` UI mutations, app/window switches,
+    explicit post-action invalidation, or TTL expiration.
+    """
+
+    def __init__(
+        self,
+        *,
+        capture_elements_fn: Callable[..., tuple[list[LiveAXElement], str | None, float]] | None = None,
+        capture_menus_fn: Callable[..., tuple[list[LiveAXMenuItem], str | None, float]] | None = None,
+        frontmost_app_fn: Callable[[], tuple[int | None, str | None]] | None = None,
+        window_key_fn: Callable[[int], Any] | None = None,
+        observer_watch_fn: Callable[[int], bool] | None = None,
+        max_age_s: float = 3.0,
+        menu_max_age_s: float = 8.0,
+        enable_observer: bool = True,
+        clock_fn: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._capture_elements_fn = capture_elements_fn or capture_live_ax_elements
+        self._capture_menus_fn = capture_menus_fn or capture_live_ax_menu_items
+        self._frontmost_app_fn = frontmost_app_fn or _get_frontmost_app_identity
+        self._window_key_fn = window_key_fn or _get_focused_window_key
+        self._max_age_s = float(max_age_s)
+        self._menu_max_age_s = float(menu_max_age_s)
+        self._enable_observer = bool(enable_observer)
+        self._clock = clock_fn
+
+        self._lock = threading.RLock()
+        self._observer_worker: _MacOSAXObserverWorker | None = (
+            _MacOSAXObserverWorker(self.on_ax_notification)
+            if (self._enable_observer and observer_watch_fn is None)
+            else None
+        )
+        self._observer_watch_fn = observer_watch_fn
+
+        # Cached element state
+        self._el_pid: int | None = None
+        self._el_app_name: str | None = None
+        self._el_window_key: Any = None
+        self._elements: list[LiveAXElement] = []
+        self._el_captured_at: float = 0.0
+        self._el_dirty: bool = True
+
+        # Cached closed-menu state (per PID)
+        self._menu_pid: int | None = None
+        self._menu_app_name: str | None = None
+        self._menu_items: list[LiveAXMenuItem] = []
+        self._menu_captured_at: float = 0.0
+        self._menu_dirty: bool = True
+
+        # Diagnostics
+        self.element_hits: int = 0
+        self.element_misses: int = 0
+        self.menu_hits: int = 0
+        self.menu_misses: int = 0
+        self.observer_invalidations: int = 0
+
+    def on_ax_notification(self, pid: int, notification: str) -> None:
+        """Fast (<0.01 ms) invalidation hook fired by native `AXObserver`."""
+        with self._lock:
+            if self._el_pid == pid:
+                self._el_dirty = True
+                self.observer_invalidations += 1
+            if notification in ("AXMenuClosed", "AXFocusedWindowChanged") and self._menu_pid == pid:
+                self._menu_dirty = True
+
+    def invalidate(self, *, include_menus: bool = False) -> None:
+        """Explicitly mark cached AX snapshot dirty (called right after Mantis acts)."""
+        with self._lock:
+            self._el_dirty = True
+            if include_menus:
+                self._menu_dirty = True
+
+    def _watch_pid(self, pid: int) -> None:
+        if not self._enable_observer:
+            return
+        if self._observer_watch_fn is not None:
+            try:
+                self._observer_watch_fn(pid)
+            except Exception:
+                pass
+        elif self._observer_worker is not None:
+            self._observer_worker.ensure_watching(pid)
+
+    def get_elements(
+        self,
+        *,
+        pid: int | None = None,
+        app_name: str | None = None,
+        force_refresh: bool = False,
+    ) -> tuple[list[LiveAXElement], str | None, float, bool]:
+        """Return `(elements, app_name, elapsed_ms, cache_hit)` for the active/specified app."""
+        t0 = time.perf_counter()
+        resolved_pid, resolved_name = (
+            (pid, app_name) if pid is not None else self._frontmost_app_fn()
+        )
+        if resolved_pid is None:
+            return [], resolved_name, 0.0, False
+
+        self._watch_pid(resolved_pid)
+        win_key = self._window_key_fn(resolved_pid)
+        now = self._clock()
+
+        with self._lock:
+            if (
+                not force_refresh
+                and not self._el_dirty
+                and self._el_pid == resolved_pid
+                and self._el_window_key == win_key
+                and (now - self._el_captured_at) <= self._max_age_s
+            ):
+                self.element_hits += 1
+                return (
+                    list(self._elements),
+                    self._el_app_name or resolved_name,
+                    round((time.perf_counter() - t0) * 1000.0, 3),
+                    True,
+                )
+
+        elements, out_name, _walk_ms = self._capture_elements_fn(
+            pid=resolved_pid, app_name=resolved_name
+        )
+        captured_now = self._clock()
+        with self._lock:
+            self._el_pid = resolved_pid
+            self._el_app_name = out_name or resolved_name
+            self._el_window_key = win_key
+            self._elements = list(elements)
+            self._el_captured_at = captured_now
+            self._el_dirty = False
+            self.element_misses += 1
+        return (
+            elements,
+            out_name or resolved_name,
+            round((time.perf_counter() - t0) * 1000.0, 3),
+            False,
+        )
+
+    def get_menu_items(
+        self,
+        *,
+        pid: int | None = None,
+        app_name: str | None = None,
+        force_refresh: bool = False,
+    ) -> tuple[list[LiveAXMenuItem], str | None, float, bool]:
+        """Return `(menu_items, app_name, elapsed_ms, cache_hit)` for the active/specified app."""
+        t0 = time.perf_counter()
+        resolved_pid, resolved_name = (
+            (pid, app_name) if pid is not None else self._frontmost_app_fn()
+        )
+        if resolved_pid is None:
+            return [], resolved_name, 0.0, False
+
+        self._watch_pid(resolved_pid)
+        now = self._clock()
+        with self._lock:
+            if (
+                not force_refresh
+                and not self._menu_dirty
+                and self._menu_pid == resolved_pid
+                and (now - self._menu_captured_at) <= self._menu_max_age_s
+            ):
+                self.menu_hits += 1
+                return (
+                    list(self._menu_items),
+                    self._menu_app_name or resolved_name,
+                    round((time.perf_counter() - t0) * 1000.0, 3),
+                    True,
+                )
+
+        items, out_name, _walk_ms = self._capture_menus_fn(
+            pid=resolved_pid, app_name=resolved_name
+        )
+        captured_now = self._clock()
+        with self._lock:
+            self._menu_pid = resolved_pid
+            self._menu_app_name = out_name or resolved_name
+            self._menu_items = list(items)
+            self._menu_captured_at = captured_now
+            self._menu_dirty = False
+            self.menu_misses += 1
+        return (
+            items,
+            out_name or resolved_name,
+            round((time.perf_counter() - t0) * 1000.0, 3),
+            False,
+        )
+
+    def prewarm_frontmost(self, *, include_menus: bool = False) -> dict[str, Any]:
+        """Warm frontmost app AX tree (and optionally closed menus) speculatively while speaking."""
+        t0 = time.perf_counter()
+        els, app_name, el_ms, el_hit = self.get_elements()
+        menu_ms = 0.0
+        menu_hit = False
+        menu_count = 0
+        if include_menus:
+            menus, _, menu_ms, menu_hit = self.get_menu_items()
+            menu_count = len(menus)
+        return {
+            "app_name": app_name,
+            "num_elements": len(els),
+            "elements_ms": el_ms,
+            "elements_cache_hit": el_hit,
+            "num_menus": menu_count,
+            "menus_ms": menu_ms,
+            "menus_cache_hit": menu_hit,
+            "total_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+        }
+
+
+_DEFAULT_LIVE_AX_CACHE: LiveAXCache | None = None
+_DEFAULT_AX_CACHE_LOCK = threading.Lock()
+
+
+def get_live_ax_cache() -> LiveAXCache:
+    """Return the process-wide `AXObserver`-backed `LiveAXCache` singleton."""
+    global _DEFAULT_LIVE_AX_CACHE
+    with _DEFAULT_AX_CACHE_LOCK:
+        if _DEFAULT_LIVE_AX_CACHE is None:
+            _DEFAULT_LIVE_AX_CACHE = LiveAXCache()
+        return _DEFAULT_LIVE_AX_CACHE
+
+
+def invalidate_live_ax_cache(*, include_menus: bool = False) -> None:
+    """Invalidate the process-wide live AX cache (no-op if not initialized yet)."""
+    with _DEFAULT_AX_CACHE_LOCK:
+        if _DEFAULT_LIVE_AX_CACHE is not None:
+            _DEFAULT_LIVE_AX_CACHE.invalidate(include_menus=include_menus)
+
+
 def resolve_live_ax_target(
     target: str,
     *,
@@ -723,10 +1449,14 @@ def resolve_live_ax_target(
     min_score: float = 0.72,
     pid: int | None = None,
     app_name: str | None = None,
+    use_cache: bool = True,
 ) -> AXMatchResult | None:
-    """One-call helper: capture frontmost app AX tree and resolve `target` if confident."""
+    """One-call helper: capture/fetch frontmost app AX tree and resolve `target` if confident."""
     t0 = time.perf_counter()
-    elements, _, _ = capture_live_ax_elements(pid=pid, app_name=app_name)
+    if use_cache:
+        elements, _, _, _ = get_live_ax_cache().get_elements(pid=pid, app_name=app_name)
+    else:
+        elements, _, _ = capture_live_ax_elements(pid=pid, app_name=app_name)
     match = match_ax_element(elements, target, prefer_input=prefer_input, min_score=min_score)
     if match is None:
         return None
@@ -740,4 +1470,58 @@ def resolve_live_ax_target(
         elapsed_ms=elapsed_ms,
         candidates=match.candidates,
         ambiguous=match.ambiguous,
+    )
+
+
+def resolve_live_ax_menu_target(
+    target: str,
+    *,
+    min_score: float = 0.88,
+    pid: int | None = None,
+    app_name: str | None = None,
+    use_cache: bool = True,
+) -> AXMenuMatchResult | None:
+    """Resolve `target` against the frontmost app's closed `AXMenuBar` leaf items."""
+    t0 = time.perf_counter()
+    if use_cache:
+        items, _, _, _ = get_live_ax_cache().get_menu_items(pid=pid, app_name=app_name)
+    else:
+        items, _, _ = capture_live_ax_menu_items(pid=pid, app_name=app_name)
+    match = match_ax_menu_item(items, target, min_score=min_score)
+    if match is None:
+        return None
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    return AXMenuMatchResult(
+        item=match.item,
+        confidence=match.confidence,
+        strategy=match.strategy,
+        elapsed_ms=elapsed_ms,
+        ambiguous=match.ambiguous,
+        candidates=match.candidates,
+    )
+
+
+def resolve_live_contextual_search_field(
+    *,
+    pid: int | None = None,
+    app_name: str | None = None,
+    use_cache: bool = True,
+) -> AXMatchResult | None:
+    """Resolve an in-page or native in-app search input for contextual `"search for X"`."""
+    t0 = time.perf_counter()
+    if use_cache:
+        elements, _, _, _ = get_live_ax_cache().get_elements(pid=pid, app_name=app_name)
+    else:
+        elements, _, _ = capture_live_ax_elements(pid=pid, app_name=app_name)
+    match = find_contextual_search_field(elements)
+    if match is None:
+        return None
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    return AXMatchResult(
+        element=match.element,
+        x_pt=match.x_pt,
+        y_pt=match.y_pt,
+        confidence=match.confidence,
+        strategy=match.strategy,
+        elapsed_ms=elapsed_ms,
     )
