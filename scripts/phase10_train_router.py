@@ -45,7 +45,9 @@ def main() -> None:
     parser.add_argument("--grad-accum", type=int, default=4)
     parser.add_argument("--lr", type=float, default=2e-4)
     parser.add_argument("--lora-rank", type=int, default=16)
+    parser.add_argument("--lora-alpha", type=float, default=32.0)
     parser.add_argument("--no-lora", action="store_true")
+    parser.add_argument("--no-save-merged", action="store_true")
     parser.add_argument("--max-seq-len", type=int, default=1024)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--max-screen2ax", type=int, default=1200)
@@ -57,27 +59,27 @@ def main() -> None:
     parser.add_argument(
         "--mlx-out",
         type=Path,
-        default=Path("artifacts/phase10/mantis-router-qwen3.5-0.8b-4bit"),
+        default=Path("artifacts/phase12/mantis-router-v2-qwen3.5-2b-4bit"),
     )
     parser.add_argument("--q-bits", type=int, default=4)
     parser.add_argument("--q-group-size", type=int, default=64)
     parser.add_argument(
         "--eval-out",
         type=Path,
-        default=Path("benchmarks/results/phase10_router_uipad_mlx.json"),
+        default=Path("benchmarks/results/phase12_router_v2_2b_mlx.json"),
     )
     args = parser.parse_args()
 
     if args.build_data:
-        from mantis.data.router_dataset import build_phase10_router_corpus
+        from mantis.data.router_dataset import build_router_v2_corpus
 
-        manifest = build_phase10_router_corpus(
+        manifest = build_router_v2_corpus(
             args.data_dir,
             seed=args.seed,
             max_screen2ax=args.max_screen2ax,
             max_oasst1=args.max_oasst1,
         )
-        print("Built Phase 10 router corpus:", json.dumps(manifest, indent=2), flush=True)
+        print("Built Router v2 corpus:", json.dumps(manifest, indent=2), flush=True)
 
     if args.train:
         from mantis.train.router_trainer import RouterTrainConfig, train_router
@@ -95,18 +97,21 @@ def main() -> None:
             lr=args.lr,
             use_lora=not args.no_lora,
             lora_rank=args.lora_rank,
+            lora_alpha=args.lora_alpha,
             seed=args.seed,
             pilot_gate_step=args.eval_every,
+            save_merged_checkpoint=not args.no_save_merged,
         )
         summary = train_router(cfg)
         print(
-            "Finished Phase 10 router training:",
+            "Finished router training:",
             json.dumps(
                 {
                     "best_step": summary["best_step"],
                     "best_composite_score": summary["best_composite_score"],
                     "elapsed_s": summary["elapsed_s"],
                     "best_dir": summary["best_dir"],
+                    "best_lora_dir": summary.get("best_lora_dir"),
                 },
                 indent=2,
             ),

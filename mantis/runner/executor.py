@@ -11,11 +11,12 @@ Connects:
 from __future__ import annotations
 
 import math
+import re
 import threading
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Protocol
+from typing import TYPE_CHECKING, Any, Callable, Protocol, Sequence
 
 from PIL import Image
 
@@ -49,7 +50,11 @@ from mantis.runner.macos_os import (
     norm_to_screen_pt,
     save_click_overlay,
 )
-from mantis.runner.ocr_grounding import OCRMatchResult, resolve_ocr_target
+from mantis.runner.ocr_grounding import (
+    OCRMatchResult,
+    extract_ocr_visible_text,
+    resolve_ocr_target,
+)
 from mantis.runner.planner import (
     ActionPlan,
     ActionStep,
@@ -137,6 +142,7 @@ AXResolverFn = Callable[[str, bool], AXMatchResult | None]
 AXMenuResolverFn = Callable[[str], AXMenuMatchResult | None]
 AXMenuPressFn = Callable[[Any], bool]
 OCRResolverFn = Callable[[Image.Image, str, bool], OCRMatchResult | None]
+OCRTextExtractorFn = Callable[[Image.Image], tuple[list[str], float]]
 ContextualSearchResolverFn = Callable[[], AXMatchResult | None]
 AXElementsSnapshotFn = Callable[[], tuple[list[LiveAXElement], str | None]]
 AXInvalidateFn = Callable[[bool], None]
@@ -145,6 +151,62 @@ CursorPosFn = Callable[[], tuple[float, float] | None]
 ClickReticleCallback = Callable[[float, float, str], None]
 DestructivePreviewCallback = Callable[[float, float, str, str], None]
 DestructivePreviewClearCallback = Callable[[], None]
+
+_QUESTION_START_RE = re.compile(
+    r"^(?:"
+    r"what(?:'s|\s+is|\s+are|\s+does|\s+did|\s+was|\s+were|\s+do)?|"
+    r"which|who(?:'s|\s+is)?|where(?:'s|\s+is)?|when(?:'s|\s+is)?|why|how(?:\s+much|\s+many|\s+long)?|"
+    r"is|are|was|were|does|do|did|has|have|"
+    r"tell\s+me|read\s+(?:the|this|out|me)|summarize|explain|list\s+(?:the|all)|count|check\s+(?:if|whether)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_ACTION_START_RE = re.compile(
+    r"^(?:click|tap|press|hit|select|open|launch|switch\s+to|type|enter|write|"
+    r"search|find|look\s+up|scroll|turn|toggle|enable|disable|close|go\s+to)\b",
+    re.IGNORECASE,
+)
+
+
+def is_question_like_intent(intent: str) -> bool:
+    """Return True when `intent` asks a screen-reading/status question rather than an action."""
+    s = (intent or "").strip()
+    if not s:
+        return False
+    if _ACTION_START_RE.match(s) and not s.endswith("?"):
+        return False
+    if s.endswith("?"):
+        return not bool(_ACTION_START_RE.match(s))
+    return bool(_QUESTION_START_RE.match(s))
+
+
+def is_sparse_static_texts(
+    static_texts: Sequence[str],
+    *,
+    min_items: int = 3,
+    min_chars: int = 40,
+) -> bool:
+    """Return True when live AX `static_texts` is missing or too sparse for reliable Screen Q&A."""
+    cleaned = [t.strip() for t in static_texts if t and t.strip()]
+    if len(cleaned) < min_items:
+        return True
+    return sum(len(t) for t in cleaned) < min_chars
+
+
+def _merge_visible_texts(ax_texts: Sequence[str], ocr_texts: Sequence[str]) -> tuple[str, ...]:
+    merged: list[str] = []
+    seen: set[str] = set()
+    for src in (ax_texts, ocr_texts):
+        for t in src:
+            c = (t or "").strip()
+            if not c:
+                continue
+            k = c.lower()
+            if k not in seen:
+                seen.add(k)
+                merged.append(c)
+    return tuple(merged)
 
 
 @dataclass
@@ -236,6 +298,8 @@ class MantisEverydayRunner:
         menu_press_fn: AXMenuPressFn | None = None,
         use_ocr_grounding: bool = True,
         ocr_resolver: OCRResolverFn | None = None,
+        use_ocr_qa: bool = True,
+        ocr_text_extractor: OCRTextExtractorFn | None = None,
         contextual_search_resolver: ContextualSearchResolverFn | None = None,
         ax_invalidate_fn: AXInvalidateFn | None = None,
         ax_state_fn: AXStateFn | None = None,
@@ -283,6 +347,11 @@ class MantisEverydayRunner:
             lambda img, target, prefer_input: resolve_ocr_target(
                 img, target, prefer_input=prefer_input
             )
+        )
+        self.use_ocr_qa = bool(use_ocr_qa)
+        self._explicit_ocr_text_extractor = ocr_text_extractor is not None
+        self.ocr_text_extractor: OCRTextExtractorFn = ocr_text_extractor or (
+            lambda img: extract_ocr_visible_text(img)
         )
         self._explicit_search_resolver = contextual_search_resolver is not None
         self.contextual_search_resolver: ContextualSearchResolverFn = (
@@ -565,6 +634,7 @@ class MantisEverydayRunner:
         else:
             backend = self.os_backend
 
+        # Legacy v1 fallback nav-role heuristic (used ONLY when router does not support v2 `f=done`!)
         _NAV_ROLES = frozenset(
             {
                 "AXRow",
@@ -577,32 +647,49 @@ class MantisEverydayRunner:
                 "AXPopUpButton",
             }
         )
+        router_supports_done = bool(getattr(self.router, "supports_done", False))
         is_compound = bool(
-            __import__("re").search(r"\b(?:then|and\s+then|and)\b", normalized, flags=__import__("re").IGNORECASE)
+            re.search(r"\b(?:then|and\s+then|and)\b", normalized, flags=re.IGNORECASE)
         )
         explicit_click_cmd = bool(
-            __import__("re").match(
+            re.match(
                 r"^(?:click|tap|press|hit|select)\b",
                 normalized,
-                flags=__import__("re").IGNORECASE,
+                flags=re.IGNORECASE,
             )
         )
         is_search_intent = bool(
-            __import__("re").match(
+            re.match(
                 r"^(?:search|find|look\s+up)\b",
                 normalized,
-                flags=__import__("re").IGNORECASE,
+                flags=re.IGNORECASE,
             )
         )
         is_static_dry_run = (static_image is not None) or (
             isinstance(backend, DryRunMacOSBackend) and backend.static_image is not None
         )
 
+        def _inject_ocr_text(cur_static: tuple[str, ...]) -> tuple[tuple[str, ...], float, bool]:
+            """Capture active display (NSWindowSharingNone) and extract Vision OCR lines (~8 ms)."""
+            if not self.use_ocr_qa:
+                return cur_static, 0.0, False
+            try:
+                cap_img, _ = backend.capture(window_only=window_only)
+                if cap_img is None:
+                    return cur_static, 0.0, False
+                ocr_lines, ocr_elapsed = self.ocr_text_extractor(cap_img)
+                if ocr_lines:
+                    return _merge_visible_texts(cur_static, ocr_lines), float(ocr_elapsed), True
+                return cur_static, float(ocr_elapsed), False
+            except Exception:
+                return cur_static, 0.0, False
+
         logs: list[StepExecutionLog] = []
         done_history: list[str] = []
         last_action_sig: tuple[str, str] | None = None
         seen_screen_actions: set[tuple[str, str, str]] = set()
         prev_screen_hash: str | None = None
+        unchanged_screen_steps: int = 0
         last_synthetic_pt: tuple[float, float] | None = None
         last_front_app: str | None = None
         trust_cache: dict[str, AppTrustPolicy] = {}
@@ -711,12 +798,30 @@ class MantisEverydayRunner:
                 if self._explicit_ax_elements_fn
                 else tuple(get_live_ax_cache().get_cached_static_texts())
             )
+            ocr_injected = False
+            ocr_ms = 0.0
+            # Pre-route Vision OCR injection on question-like intents when AX static_texts is sparse
+            # (Chrome web pages, PDFs, images): feeds `Visible text:` before routing & answering!
+            if (
+                self.use_ocr_qa
+                and is_question_like_intent(normalized)
+                and is_sparse_static_texts(live_static)
+            ):
+                live_static, ocr_ms, ocr_injected = _inject_ocr_text(live_static)
+
             screen = serialize_screen_prefix(
                 front_app, elements, query=normalized, static_texts=live_static
             )
-            # If a navigation follow-up step saw zero change in the UI, stop cleanly (avoid pointless loops!)
-            if step_idx > 0 and not is_compound and prev_screen_hash is not None and screen.screen_hash == prev_screen_hash:
-                break
+            # Screen-hash stagnation guard:
+            # - For v1 routers without `done`: stop immediately on unchanged non-compound follow-up.
+            # - For v2 routers with `done`: allow 1 observation with updated `history` so the model can
+            #   emit `done`, then hard-stop if screen remains unchanged twice in a row.
+            if step_idx > 0 and prev_screen_hash is not None and screen.screen_hash == prev_screen_hash:
+                unchanged_screen_steps += 1
+                if (not router_supports_done and not is_compound) or unchanged_screen_steps >= 2:
+                    break
+            else:
+                unchanged_screen_steps = 0
             prev_screen_hash = screen.screen_hash
 
             r_dec = self.router.route(
@@ -730,8 +835,8 @@ class MantisEverydayRunner:
 
             # 3. Unified Route Dispatch
             # If the router only abstained on a near-threshold concrete action (e.g. type p=0.78
-            # or click p=0.79 < 0.80) and its top choice was NOT genuinely `ask` ('q') or
-            # `decline` ('d'), promote that concrete route so Decide / visual fallback can resolve it!
+            # or click p=0.79 < 0.80, or `done` on a follow-up step) and its top choice was NOT
+            # genuinely `ask` ('q') or `decline` ('d'), promote that route cleanly!
             effective_route = r_dec.route
             if (
                 r_dec.route == "ask"
@@ -741,14 +846,64 @@ class MantisEverydayRunner:
                 and r_dec.probs.get("decline", 0.0) < 0.40
             ):
                 candidate_route = CODE_TO_ROUTE.get(r_dec.raw_code, "click")
-                if r_dec.confidence >= 0.65 or (explicit_click_cmd and candidate_route == "click") or explicit_click_cmd:
-                    effective_route = candidate_route if candidate_route in ("click", "type", "open", "press", "scroll") else "click"
+                if candidate_route == "done" and (
+                    (step_idx > 0 and r_dec.confidence >= 0.55) or r_dec.confidence >= 0.65
+                ):
+                    effective_route = "done"
+                elif (
+                    r_dec.confidence >= 0.65
+                    or (explicit_click_cmd and candidate_route == "click")
+                    or explicit_click_cmd
+                ):
+                    effective_route = (
+                        candidate_route
+                        if candidate_route in ("click", "type", "open", "press", "scroll")
+                        else "click"
+                    )
+
+            if effective_route == "done":
+                dur = round((time.perf_counter() - t_step0) * 1000.0, 2)
+                detail_done = (
+                    f"Already done: {normalized}"
+                    if step_idx == 0
+                    else f"Goal complete ({step_idx} step{'s' if step_idx != 1 else ''})"
+                )
+                logs.append(
+                    StepExecutionLog(
+                        index=step_idx,
+                        kind="done",
+                        status=step_status_ok,
+                        duration_ms=dur,
+                        detail=detail_done,
+                        confidence=r_dec.confidence,
+                        grounding_source="router:done",
+                        timings_ms={**r_dec.timings_ms, "total_ms": dur},
+                    )
+                )
+                succeeded = True
+                break
 
             if effective_route == "answer":
+                answer_screen = screen
+                if (
+                    self.use_ocr_qa
+                    and not ocr_injected
+                    and is_sparse_static_texts(live_static)
+                ):
+                    merged_static, post_ocr_ms, post_injected = _inject_ocr_text(live_static)
+                    ocr_ms = round(ocr_ms + post_ocr_ms, 2)
+                    if post_injected:
+                        ocr_injected = True
+                        answer_screen = serialize_screen_prefix(
+                            front_app, elements, query=normalized, static_texts=merged_static
+                        )
                 ans_text, ans_ms = self.router.answer(
-                    normalized, front_app, elements, screen=screen
+                    normalized, front_app, elements, screen=answer_screen
                 )
                 dur = round((time.perf_counter() - t_step0) * 1000.0, 2)
+                ans_timings = {**r_dec.timings_ms, "answer_ms": ans_ms, "total_ms": dur}
+                if ocr_injected or ocr_ms > 0.0:
+                    ans_timings["ocr_ms"] = ocr_ms
                 logs.append(
                     StepExecutionLog(
                         index=step_idx,
@@ -757,14 +912,14 @@ class MantisEverydayRunner:
                         duration_ms=dur,
                         detail=ans_text or "(no answer)",
                         confidence=r_dec.confidence,
-                        grounding_source="router:answer",
-                        timings_ms={**r_dec.timings_ms, "answer_ms": ans_ms, "total_ms": dur},
+                        grounding_source="router:answer+ocr" if ocr_injected else "router:answer",
+                        timings_ms=ans_timings,
                     )
                 )
                 break
 
             if effective_route == "ask":
-                # On a post-navigation follow-up step, no further unambiguous action means Step 0 finished the job
+                # On a follow-up step, no further unambiguous action means prior step(s) finished the job
                 if step_idx > 0 and not is_compound:
                     break
                 dur = round((time.perf_counter() - t_step0) * 1000.0, 2)
@@ -830,8 +985,16 @@ class MantisEverydayRunner:
                 )
                 logs.append(step_log)
                 done_history.append(f"opened {app_target}")
-                only_open_cmd = normalized.lower() in (f"open {app_target.lower()}", f"launch {app_target.lower()}", f"switch to {app_target.lower()}")
-                if preview_only or only_open_cmd or step_log.status not in ("ok", "dry_run", "preview"):
+                only_open_cmd = normalized.lower() in (
+                    f"open {app_target.lower()}",
+                    f"launch {app_target.lower()}",
+                    f"switch to {app_target.lower()}",
+                )
+                if (
+                    preview_only
+                    or step_log.status not in ("ok", "dry_run", "preview")
+                    or (not router_supports_done and only_open_cmd)
+                ):
                     succeeded = step_log.status in ("ok", "dry_run", "preview")
                     break
                 step_settle_s = max(settle_s, 0.45)
@@ -842,13 +1005,14 @@ class MantisEverydayRunner:
                 )
                 keys = tuple(
                     k.strip().lower()
-                    for k in __import__("re").split(r"[+\s]+", key_arg.strip())
+                    for k in re.split(r"[+\s]+", key_arg.strip())
                     if k.strip()
                 ) or ("enter",)
                 sig = ("press", "+".join(keys))
-                if sig == last_action_sig:
+                if sig == last_action_sig or (screen.screen_hash, sig[0], sig[1]) in seen_screen_actions:
                     break
                 last_action_sig = sig
+                seen_screen_actions.add((screen.screen_hash, sig[0], sig[1]))
                 step = ActionStep(kind="hotkey", keys=keys)
                 safety = assess_step_safety(
                     step, frontmost_app=front_app, allow_sensitive_apps=self.allow_sensitive_apps
@@ -882,7 +1046,11 @@ class MantisEverydayRunner:
                 )
                 logs.append(step_log)
                 done_history.append(f"pressed {'+'.join(keys)}")
-                if preview_only or not is_compound or step_log.status not in ("ok", "dry_run", "preview"):
+                if (
+                    preview_only
+                    or step_log.status not in ("ok", "dry_run", "preview")
+                    or (not router_supports_done and not is_compound)
+                ):
                     succeeded = step_log.status in ("ok", "dry_run", "preview")
                     break
 
@@ -891,6 +1059,11 @@ class MantisEverydayRunner:
                     normalized, "scroll", front_app, elements, screen=screen
                 )
                 dy = 8 if "up" in dir_arg.lower() else -8
+                sig = ("scroll", "up" if dy > 0 else "down")
+                if (screen.screen_hash, sig[0], sig[1]) in seen_screen_actions:
+                    break
+                last_action_sig = sig
+                seen_screen_actions.add((screen.screen_hash, sig[0], sig[1]))
                 step = ActionStep(kind="scroll", scroll_dy=dy)
                 step_log = self._run_one_step(
                     idx=step_idx,
@@ -907,7 +1080,11 @@ class MantisEverydayRunner:
                 )
                 logs.append(step_log)
                 done_history.append(f"scrolled {'up' if dy > 0 else 'down'}")
-                if preview_only or not is_compound or step_log.status not in ("ok", "dry_run", "preview"):
+                if (
+                    preview_only
+                    or step_log.status not in ("ok", "dry_run", "preview")
+                    or (not router_supports_done and not is_compound)
+                ):
                     succeeded = step_log.status in ("ok", "dry_run", "preview")
                     break
 
@@ -1016,13 +1193,13 @@ class MantisEverydayRunner:
                     step_idx=step_idx, kind="type", status=step_status_ok, detail=detail_str, app_name=front_app
                 )
                 done_history.append(f"typed {text_arg!r}")
-                if preview_only or not is_compound:
+                if preview_only or (not router_supports_done and not is_compound):
                     break
+                if is_search_intent:
+                    step_settle_s = max(settle_s, 0.35)
 
             else:
                 # Route == "click" (or explicit click / low-confidence fallthrough into hybrid cascade!)
-                # On low-confidence router fallthrough, let deterministic AX ordinal/label + Vision OCR + Mantis v3
-                # handle it directly if the router's Decide isn't confident.
                 d_dec = self.router.decide(
                     normalized,
                     front_app,
@@ -1033,10 +1210,10 @@ class MantisEverydayRunner:
                 )
                 if d_dec.element is not None and d_dec.element.frame_pt is not None:
                     # State-aware toggle guard: don't toggle a switch that is ALREADY in the desired state!
-                    m_state = __import__("re").match(
+                    m_state = re.match(
                         r"^(?:turn|switch)\s+(on|off)\b|^(enable|disable)\b",
                         normalized,
-                        flags=__import__("re").IGNORECASE,
+                        flags=re.IGNORECASE,
                     )
                     if m_state and d_dec.element.value in ("on", "off"):
                         raw_want = (m_state.group(1) or m_state.group(2) or "").lower()
@@ -1155,20 +1332,31 @@ class MantisEverydayRunner:
                     self._emit_step_progress(
                         step_idx=step_idx, kind="click", status=step_status_ok, detail=detail_str, app_name=front_app
                     )
-                    done_history.append(f"clicked {d_dec.element.label or normalized}")
-                    # Real closed-loop continuation: if Step k clicked a navigation/sidebar/tab row
-                    # on a non-trivial goal (e.g. "turn my Bluetooth off" clicked Bluetooth [row]),
-                    # let the new pane settle and re-observe for Step k+1 instead of exiting early!
-                    clicked_lbl_low = (d_dec.element.label or "").strip().lower()
-                    is_nav_step = (d_dec.element.role in _NAV_ROLES) and not (
-                        explicit_click_cmd and clicked_lbl_low and clicked_lbl_low in normalized.lower()
-                    )
-                    if preview_only or (not is_compound and not is_nav_step):
-                        break
-                    if is_nav_step:
-                        step_settle_s = max(settle_s, 0.35)
+                    clicked_lbl = d_dec.element.label or normalized
+                    done_history.append(f"clicked {clicked_lbl} [{d_dec.element.role_short}]")
+                    if router_supports_done:
+                        # Router v2: observe -> act -> settle -> re-observe until model predicts `done`!
+                        if preview_only:
+                            break
+                        if d_dec.element.role in _NAV_ROLES:
+                            step_settle_s = max(settle_s, 0.35)
+                    else:
+                        # Backward-compat v1 8-route bundle: stop unless compound or nav-role transition.
+                        clicked_lbl_low = clicked_lbl.strip().lower()
+                        is_nav_step = (d_dec.element.role in _NAV_ROLES) and not (
+                            explicit_click_cmd and clicked_lbl_low and clicked_lbl_low in normalized.lower()
+                        )
+                        if preview_only or (not is_compound and not is_nav_step):
+                            break
+                        if is_nav_step:
+                            step_settle_s = max(settle_s, 0.35)
                 else:
                     # AX Decide returned `none` -> seamless fallback to Closed-Menu -> Vision OCR -> Mantis v3 MLX!
+                    sig = ("visual_click", normalized.lower())
+                    if sig == last_action_sig or (screen.screen_hash, sig[0], sig[1]) in seen_screen_actions:
+                        break
+                    last_action_sig = sig
+                    seen_screen_actions.add((screen.screen_hash, sig[0], sig[1]))
                     fallback_step = ActionStep(kind="click", target=normalized)
                     safety = assess_step_safety(
                         fallback_step,
@@ -1214,7 +1402,11 @@ class MantisEverydayRunner:
                     if step_log.click_xy_pt is not None:
                         last_synthetic_pt = step_log.click_xy_pt
                     done_history.append(f"visual-clicked {normalized}")
-                    if preview_only or not is_compound or step_log.status not in ("ok", "dry_run", "preview"):
+                    if (
+                        preview_only
+                        or step_log.status not in ("ok", "dry_run", "preview")
+                        or (not router_supports_done and not is_compound)
+                    ):
                         succeeded = step_log.status in ("ok", "dry_run", "preview")
                         break
 

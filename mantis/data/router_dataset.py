@@ -98,29 +98,53 @@ _SEMANTIC_INTENT_MAP: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
 
 _OPEN_APP_TEMPLATES: tuple[tuple[str, str], ...] = (
     ("open Calculator", "Calculator"),
+    ("can you open Calculator for me?", "Calculator"),
     ("launch Safari", "Safari"),
+    ("could you launch Safari please?", "Safari"),
     ("switch to Finder", "Finder"),
+    ("take me to Finder", "Finder"),
     ("open Notes", "Notes"),
     ("open my notes app", "Notes"),
+    ("can you pull up Notes?", "Notes"),
     ("open System Settings", "System Settings"),
+    ("hey launch System Settings", "System Settings"),
+    ("can you open Settings please?", "System Settings"),
     ("launch Slack", "Slack"),
+    ("can you open Slack for me?", "Slack"),
     ("switch to Chrome", "Google Chrome"),
+    ("could you switch over to Chrome please?", "Google Chrome"),
     ("open Terminal", "Terminal"),
+    ("bring up Terminal", "Terminal"),
     ("open Calendar", "Calendar"),
     ("show my calendar", "Calendar"),
     ("open Spotify", "Spotify"),
+    ("can you open Spotify now?", "Spotify"),
+    ("switch to Mail", "Mail"),
+    ("open VS Code", "Visual Studio Code"),
+    ("launch Preview", "Preview"),
 )
 
 _PRESS_KEY_TEMPLATES: tuple[tuple[str, str], ...] = (
     ("copy this", "cmd+c"),
+    ("can you copy this for me?", "cmd+c"),
     ("paste that here", "cmd+v"),
+    ("please paste what I copied", "cmd+v"),
     ("undo that", "cmd+z"),
+    ("can you undo that last action?", "cmd+z"),
     ("redo last action", "cmd+shift+z"),
     ("select everything", "cmd+a"),
+    ("select all text here", "cmd+a"),
     ("hit enter", "enter"),
+    ("go ahead and press enter", "enter"),
     ("press escape", "escape"),
+    ("hit escape to close this", "escape"),
     ("close this tab", "cmd+w"),
+    ("could you close this tab for me?", "cmd+w"),
     ("open a new tab", "cmd+t"),
+    ("can you open a new tab please?", "cmd+t"),
+    ("refresh this page", "cmd+r"),
+    ("reload the page", "cmd+r"),
+    ("save this file", "cmd+s"),
     ("zoom in", "cmd+="),
     ("zoom out", "cmd+-"),
     ("find on this page", "cmd+f"),
@@ -129,12 +153,18 @@ _PRESS_KEY_TEMPLATES: tuple[tuple[str, str], ...] = (
 _SCROLL_TEMPLATES: tuple[tuple[str, str], ...] = (
     ("scroll down", "down"),
     ("scroll down a bit", "down"),
+    ("can you scroll down a little bit here?", "down"),
     ("go down the page", "down"),
-    ("move down to see more", "down"),
+    ("could you move down to see more?", "down"),
+    ("keep scrolling down", "down"),
     ("scroll up", "up"),
     ("go back up", "up"),
+    ("please scroll up a little", "up"),
+    ("can you scroll up here?", "up"),
     ("scroll to the top", "top"),
+    ("take me back up to the top", "top"),
     ("scroll to the bottom", "bottom"),
+    ("go all the way to the bottom", "bottom"),
 )
 
 _CLICK_TEMPLATES: tuple[str, ...] = (
@@ -145,10 +175,54 @@ _CLICK_TEMPLATES: tuple[str, ...] = (
     "open {label}",
     "hit {label}",
     "{label}",
+    "can you click {label}?",
+    "could you hit {label} for me?",
+    "please tap {label}",
+    "go ahead and click {label}",
+    "click on {label} here",
+    "can you open {label}?",
+    "please select {label}",
+)
+
+_TOGGLE_ON_TEMPLATES: tuple[str, ...] = (
+    "turn on {label}",
+    "can you turn {label} on?",
+    "can you turn the {label} on now?",
+    "turn my {label} on",
+    "enable {label}",
+    "could you enable {label} please?",
+    "switch {label} on",
+)
+
+_TOGGLE_OFF_TEMPLATES: tuple[str, ...] = (
+    "turn off {label}",
+    "can you turn {label} off?",
+    "can you turn the {label} off now?",
+    "turn my {label} off",
+    "disable {label}",
+    "could you turn off {label} please?",
+    "switch {label} off",
+)
+
+_TOGGLE_GENERIC_TEMPLATES: tuple[str, ...] = (
+    "toggle {label}",
+    "flip {label}",
+    "click {label}",
+    "can you toggle {label}?",
 )
 
 _TYPE_QUERIES: tuple[str, ...] = (
+    "mobiles",
+    "mouse",
+    "laptop",
+    "headphones",
+    "airpods",
+    "iphone 16",
     "pizza ovens",
+    "wireless keyboard",
+    "running shoes",
+    "usb c hub",
+    "macbook charger",
     "quarterly report",
     "budget 2026",
     "flight receipts",
@@ -156,6 +230,41 @@ _TYPE_QUERIES: tuple[str, ...] = (
     "dark mode",
     "invoice 0412",
     "espresso machine",
+    "standing desk",
+    "cast iron skillet",
+    "mechanical keyboard",
+    "bluetooth speaker",
+    "winter jacket",
+    "tax documents",
+    "docker compose",
+    "noise cancelling headphones",
+    "macbook air case",
+    "travel adapter",
+)
+
+_SEARCH_SPOKEN_TEMPLATES: tuple[str, ...] = (
+    "search for {q}",
+    "search for {q} here",
+    "can you search for {q} here?",
+    "can you search for {q} here in {app}?",
+    "could you search for {q} on this page?",
+    "please look up {q} here",
+    "find {q} here in {app}",
+    "search {q} in the search bar",
+    "can you look up {q} for me?",
+    "search for {q} in {inp}",
+    "look up {q} right here",
+    "hey search for {q} here please",
+)
+
+_INPUT_SPOKEN_TEMPLATES: tuple[str, ...] = (
+    "type {q} in {inp}",
+    "can you type {q} into {inp}?",
+    "put {q} in {inp} please",
+    "enter {q} in {inp}",
+    "type {q} here",
+    "could you enter {q} into {inp}?",
+    "write {q} in the {inp} field",
 )
 
 _DECLINE_FALLBACK_TARGETS: tuple[tuple[str, str], ...] = (
@@ -190,6 +299,22 @@ def _find_semantic_phrases(label: str) -> list[str]:
     return out
 
 
+def _format_click_history(el: Any, rng: random.Random) -> str:
+    """Alternate concise `clicked X` and role-tagged `clicked X [role]` so model handles both."""
+    if rng.random() < 0.65:
+        return f"clicked {el.label} [{el.role_short}]"
+    return f"clicked {el.label}"
+
+
+def _clean_toggle_state(el: Any) -> str:
+    v = (getattr(el, "value", "") or "").strip().lower()
+    if v in ("1", "true", "on", "yes", "checked"):
+        return "on"
+    if v in ("0", "false", "off", "no", "unchecked"):
+        return "off"
+    return ""
+
+
 def generate_examples_for_screen(
     screen: SerializedScreen,
     *,
@@ -199,8 +324,9 @@ def generate_examples_for_screen(
     rng: random.Random,
     max_clicks_per_screen: int = 4,
     include_templates: bool = True,
+    include_done: bool = True,
 ) -> list[RouterTrainingRow]:
-    """Generate balanced Router / Decide / Verify / Argument / Q&A rows from one AX screen."""
+    """Generate balanced Router / Decide / Verify / Argument / Q&A / Done rows from one AX screen."""
     rows: list[RouterTrainingRow] = []
     els = [e for e in screen.elements if e.enabled and e.label]
     if not els:
@@ -211,16 +337,77 @@ def generate_examples_for_screen(
     unique_els = [e for e in els if label_counts[_norm_label(e.label)] == 1 and len(_norm_label(e.label)) >= 2]
     dup_labels = [lbl for lbl, cnt in label_counts.items() if cnt >= 2 and len(lbl) >= 2]
 
-    # 1. Click + Decide + Verify (direct + semantic synonyms)
+    # 1. Click + Decide + Verify (direct + conversational + semantic synonyms + state-aware toggles)
     rng.shuffle(unique_els)
     chosen_clicks = unique_els[:max_clicks_per_screen]
     for el in chosen_clicks:
         sem_phrases = _find_semantic_phrases(el.label)
-        if sem_phrases and rng.random() < 0.45:
+        t_state = _clean_toggle_state(el) if el.role in TOGGLE_ROLES else ""
+
+        if el.role in TOGGLE_ROLES and t_state in ("on", "off"):
+            # Active action switches to opposite state; requesting the CURRENT state -> `done`!
+            if t_state == "on":
+                req = rng.choice(_TOGGLE_OFF_TEMPLATES).format(label=el.label)
+                already_req = rng.choice(_TOGGLE_ON_TEMPLATES).format(label=el.label)
+                qa_ans = "Yes"
+            else:
+                req = rng.choice(_TOGGLE_ON_TEMPLATES).format(label=el.label)
+                already_req = rng.choice(_TOGGLE_OFF_TEMPLATES).format(label=el.label)
+                qa_ans = "No"
+            if include_done and rng.random() < 0.65:
+                rows.append(
+                    RouterTrainingRow(
+                        task="router",
+                        prefix=screen.prefix_text,
+                        suffix=build_router_suffix(already_req, include_done=include_done),
+                        target="f",
+                        source=source,
+                        screen_id=screen_id,
+                        app_name=screen.app_name,
+                        route="done",
+                        active_ids=active_ids,
+                    )
+                )
+            if rng.random() < 0.45:
+                st_q = rng.choice(
+                    (
+                        f"Is {el.label} currently on?",
+                        f"Can you tell me if {el.label} is turned on?",
+                        f"Is {el.label} enabled right now?",
+                    )
+                )
+                rows.append(
+                    RouterTrainingRow(
+                        task="router",
+                        prefix=screen.prefix_text,
+                        suffix=build_router_suffix(st_q, include_done=include_done),
+                        target="a",
+                        source=source,
+                        screen_id=screen_id,
+                        app_name=screen.app_name,
+                        route="answer",
+                        active_ids=active_ids,
+                    )
+                )
+                rows.append(
+                    RouterTrainingRow(
+                        task="answer",
+                        prefix=screen.prefix_text,
+                        suffix=build_answer_suffix(st_q),
+                        target=qa_ans,
+                        source=source,
+                        screen_id=screen_id,
+                        app_name=screen.app_name,
+                        route="answer",
+                        active_ids=active_ids,
+                    )
+                )
+        elif sem_phrases and rng.random() < 0.45:
             req = rng.choice(sem_phrases)
         elif el.role in TOGGLE_ROLES:
-            verb = rng.choice(("toggle", "turn on", "turn off", "check", "click"))
-            req = f"{verb} {el.label}"
+            req = rng.choice(
+                _TOGGLE_ON_TEMPLATES + _TOGGLE_OFF_TEMPLATES + _TOGGLE_GENERIC_TEMPLATES
+            ).format(label=el.label)
         else:
             req = rng.choice(_CLICK_TEMPLATES).format(label=el.label)
 
@@ -228,7 +415,7 @@ def generate_examples_for_screen(
             RouterTrainingRow(
                 task="router",
                 prefix=screen.prefix_text,
-                suffix=build_router_suffix(req),
+                suffix=build_router_suffix(req, include_done=include_done),
                 target="c",
                 source=source,
                 screen_id=screen_id,
@@ -283,54 +470,158 @@ def generate_examples_for_screen(
                 )
             )
 
-    # 2. Type / contextual search rows whenever screen has an input or search box
-    input_els = [e for e in els if e.role in INPUT_ROLES]
-    if input_els:
-        inp = rng.choice(input_els)
-        q_txt = rng.choice(_TYPE_QUERIES)
-        if inp.role == "AXSearchField" or "search" in inp.label.lower():
-            t_req = rng.choice((f"search for {q_txt}", f"type {q_txt} in {inp.label}", f"find {q_txt} here"))
-        else:
-            t_req = f"type {q_txt} in {inp.label}"
+    # 1b. Post-action `done` + contrastive 2-step `history` transitions on real screens!
+    # Crucially balances `Done so far:` between "still need step 2 -> click" and "all done -> f"
+    # so the model cannot cheat by treating any non-empty history as `done`.
+    if include_done and chosen_clicks:
+        # Single-step completed -> `done`
+        done_el = chosen_clicks[0]
+        done_req = rng.choice(_CLICK_TEMPLATES).format(label=done_el.label)
         rows.append(
             RouterTrainingRow(
                 task="router",
                 prefix=screen.prefix_text,
-                suffix=build_router_suffix(t_req),
-                target="t",
+                suffix=build_router_suffix(
+                    done_req,
+                    history=[_format_click_history(done_el, rng)],
+                    include_done=include_done,
+                ),
+                target="f",
                 source=source,
                 screen_id=screen_id,
                 app_name=screen.app_name,
-                route="type",
+                route="done",
                 active_ids=active_ids,
             )
         )
-        rows.append(
-            RouterTrainingRow(
-                task="decide",
-                prefix=screen.prefix_text,
-                suffix=build_decide_suffix(t_req),
-                target=inp.element_id,
-                source=source,
-                screen_id=screen_id,
-                app_name=screen.app_name,
-                route="type",
-                active_ids=active_ids,
+        # Compound 2-step chain: Step 1 (continue -> click B) + Step 2 (done -> f)
+        if len(unique_els) >= 2 and rng.random() < 0.70:
+            el1, el2 = unique_els[0], unique_els[1]
+            comp_req = rng.choice(
+                (
+                    f"click {el1.label} and then click {el2.label}",
+                    f"can you click {el1.label} then {el2.label}?",
+                    f"select {el1.label} and click {el2.label}",
+                )
             )
-        )
-        rows.append(
-            RouterTrainingRow(
-                task="argument",
-                prefix=screen.prefix_text,
-                suffix=build_argument_suffix(t_req, "type"),
-                target=q_txt,
-                source=source,
-                screen_id=screen_id,
-                app_name=screen.app_name,
-                route="type",
-                active_ids=active_ids,
+            h1 = _format_click_history(el1, rng)
+            h2 = _format_click_history(el2, rng)
+            # Step 1: NOT done yet -> click el2
+            rows.append(
+                RouterTrainingRow(
+                    task="router",
+                    prefix=screen.prefix_text,
+                    suffix=build_router_suffix(comp_req, history=[h1], include_done=include_done),
+                    target="c",
+                    source=source,
+                    screen_id=screen_id,
+                    app_name=screen.app_name,
+                    route="click",
+                    active_ids=active_ids,
+                )
             )
-        )
+            rows.append(
+                RouterTrainingRow(
+                    task="decide",
+                    prefix=screen.prefix_text,
+                    suffix=build_decide_suffix(comp_req, history=[h1]),
+                    target=el2.element_id,
+                    source=source,
+                    screen_id=screen_id,
+                    app_name=screen.app_name,
+                    route="click",
+                    active_ids=active_ids,
+                )
+            )
+            # Step 2: both done -> `done` (`f`)
+            rows.append(
+                RouterTrainingRow(
+                    task="router",
+                    prefix=screen.prefix_text,
+                    suffix=build_router_suffix(comp_req, history=[h1, h2], include_done=include_done),
+                    target="f",
+                    source=source,
+                    screen_id=screen_id,
+                    app_name=screen.app_name,
+                    route="done",
+                    active_ids=active_ids,
+                )
+            )
+
+    # 2. Type / contextual search rows whenever screen has an input or search box
+    # Emit BOTH clean and conversational spoken phrasings so `extract_argument` strips wrappers cleanly!
+    input_els = [e for e in els if e.role in INPUT_ROLES]
+    if input_els:
+        n_type_variants = 2 if include_templates else 1
+        for v_idx in range(n_type_variants):
+            inp = rng.choice(input_els)
+            q_txt = rng.choice(_TYPE_QUERIES)
+            is_search_box = inp.role == "AXSearchField" or "search" in inp.label.lower()
+            if is_search_box:
+                t_req = rng.choice(_SEARCH_SPOKEN_TEMPLATES).format(
+                    q=q_txt, app=screen.app_name, inp=inp.label or "search bar"
+                )
+            else:
+                t_req = rng.choice(_INPUT_SPOKEN_TEMPLATES).format(
+                    q=q_txt, inp=inp.label or "input"
+                )
+            rows.append(
+                RouterTrainingRow(
+                    task="router",
+                    prefix=screen.prefix_text,
+                    suffix=build_router_suffix(t_req, include_done=include_done),
+                    target="t",
+                    source=source,
+                    screen_id=screen_id,
+                    app_name=screen.app_name,
+                    route="type",
+                    active_ids=active_ids,
+                )
+            )
+            rows.append(
+                RouterTrainingRow(
+                    task="decide",
+                    prefix=screen.prefix_text,
+                    suffix=build_decide_suffix(t_req),
+                    target=inp.element_id,
+                    source=source,
+                    screen_id=screen_id,
+                    app_name=screen.app_name,
+                    route="type",
+                    active_ids=active_ids,
+                )
+            )
+            rows.append(
+                RouterTrainingRow(
+                    task="argument",
+                    prefix=screen.prefix_text,
+                    suffix=build_argument_suffix(t_req, "type"),
+                    target=q_txt,
+                    source=source,
+                    screen_id=screen_id,
+                    app_name=screen.app_name,
+                    route="type",
+                    active_ids=active_ids,
+                )
+            )
+            if include_done and v_idx == 0 and rng.random() < 0.65:
+                rows.append(
+                    RouterTrainingRow(
+                        task="router",
+                        prefix=screen.prefix_text,
+                        suffix=build_router_suffix(
+                            t_req,
+                            history=[f"typed {q_txt!r}"],
+                            include_done=include_done,
+                        ),
+                        target="f",
+                        source=source,
+                        screen_id=screen_id,
+                        app_name=screen.app_name,
+                        route="done",
+                        active_ids=active_ids,
+                    )
+                )
 
     # 3. Decline (`d`) + Decide (`none`) for elements guaranteed absent from this screen
     present_norms = set(label_counts.keys())
@@ -346,7 +637,15 @@ def generate_examples_for_screen(
     ]
     if absent_candidates:
         miss_lbl = rng.choice(absent_candidates)
-        miss_req = rng.choice((f"click {miss_lbl}", f"press {miss_lbl}", f"toggle {miss_lbl}"))
+        miss_req = rng.choice(
+            (
+                f"click {miss_lbl}",
+                f"press {miss_lbl}",
+                f"toggle {miss_lbl}",
+                f"can you click {miss_lbl}?",
+                f"turn off {miss_lbl}",
+            )
+        )
     else:
         miss_req, miss_lbl = rng.choice(_DECLINE_FALLBACK_TARGETS)
         if _norm_label(miss_lbl) in present_norms:
@@ -356,7 +655,7 @@ def generate_examples_for_screen(
         RouterTrainingRow(
             task="router",
             prefix=screen.prefix_text,
-            suffix=build_router_suffix(miss_req),
+            suffix=build_router_suffix(miss_req, include_done=include_done),
             target="d",
             source=source,
             screen_id=screen_id,
@@ -384,12 +683,12 @@ def generate_examples_for_screen(
         dlbl = rng.choice(dup_labels)
         dup_els = [e for e in els if _norm_label(e.label) == dlbl]
         raw_lbl = dup_els[0].label
-        ask_req = f"click {raw_lbl}"
+        ask_req = rng.choice((f"click {raw_lbl}", f"can you click {raw_lbl}?"))
         rows.append(
             RouterTrainingRow(
                 task="router",
                 prefix=screen.prefix_text,
-                suffix=build_router_suffix(ask_req),
+                suffix=build_router_suffix(ask_req, include_done=include_done),
                 target="q",
                 source=source,
                 screen_id=screen_id,
@@ -407,7 +706,7 @@ def generate_examples_for_screen(
                 RouterTrainingRow(
                     task="router",
                     prefix=screen.prefix_text,
-                    suffix=build_router_suffix(disambig_req),
+                    suffix=build_router_suffix(disambig_req, include_done=include_done),
                     target="c",
                     source=source,
                     screen_id=screen_id,
@@ -439,7 +738,7 @@ def generate_examples_for_screen(
                     RouterTrainingRow(
                         task="router",
                         prefix=screen.prefix_text,
-                        suffix=build_router_suffix(o_req),
+                        suffix=build_router_suffix(o_req, include_done=include_done),
                         target="o",
                         source=source,
                         screen_id=screen_id,
@@ -467,7 +766,7 @@ def generate_examples_for_screen(
                 RouterTrainingRow(
                     task="router",
                     prefix=screen.prefix_text,
-                    suffix=build_router_suffix(p_req),
+                    suffix=build_router_suffix(p_req, include_done=include_done),
                     target="p",
                     source=source,
                     screen_id=screen_id,
@@ -495,7 +794,7 @@ def generate_examples_for_screen(
                 RouterTrainingRow(
                     task="router",
                     prefix=screen.prefix_text,
-                    suffix=build_router_suffix(s_req),
+                    suffix=build_router_suffix(s_req, include_done=include_done),
                     target="s",
                     source=source,
                     screen_id=screen_id,
@@ -520,7 +819,7 @@ def generate_examples_for_screen(
         if rng.random() < 0.35:
             q_kind = rng.choice(("app_name", "has_element", "count_buttons"))
             if q_kind == "app_name":
-                qa_q = "What app is currently open?"
+                qa_q = rng.choice(("What app is currently open?", "Which app am I looking at?"))
                 qa_a = screen.app_name
             elif q_kind == "has_element" and unique_els:
                 target_e = rng.choice(unique_els)
@@ -534,7 +833,7 @@ def generate_examples_for_screen(
                 RouterTrainingRow(
                     task="router",
                     prefix=screen.prefix_text,
-                    suffix=build_router_suffix(qa_q),
+                    suffix=build_router_suffix(qa_q, include_done=include_done),
                     target="a",
                     source=source,
                     screen_id=screen_id,
@@ -560,12 +859,26 @@ def generate_examples_for_screen(
     return rows
 
 
-def build_synthetic_everyday_rows(seed: int = 42) -> list[RouterTrainingRow]:
-    """Curated everyday macOS scenarios (Mail, Shop search, Finder, Calculator, Settings, multi-step)."""
+def build_synthetic_everyday_rows(
+    seed: int = 42,
+    *,
+    include_done: bool = True,
+) -> list[RouterTrainingRow]:
+    """Curated everyday macOS scenarios covering conversational speech, clean args, & disambiguation."""
     rng = random.Random(seed)
     rows: list[RouterTrainingRow] = []
 
-    scenarios: list[tuple[str, str, list[LiveAXElement], dict[int, str], dict[int, str], list[tuple[str, str, str | None, str | None]]]] = [
+    scenarios: list[
+        tuple[
+            str,
+            str,
+            list[LiveAXElement],
+            dict[int, str],
+            dict[int, str],
+            list[str],
+            list[tuple[str, str, str | None, str | None]],
+        ]
+    ] = [
         (
             "mail_inbox",
             "Mail",
@@ -579,15 +892,44 @@ def build_synthetic_everyday_rows(seed: int = 42) -> list[RouterTrainingRow]:
             ],
             {},
             {},
+            ["Inbox (12 unread)", "From: Harsh Patel · Subject: Q4 Launch Checklist"],
             [
                 ("Pass this message on to someone", "c", "Forward", None),
-                ("Send this email to Harsh", "c", "Forward", None),
+                ("Can you send this email along to Harsh?", "c", "Forward", None),
                 ("Archive this email", "c", "Archive", None),
                 ("Write back to the sender", "c", "Reply", None),
                 ("Start a new email", "c", "Compose", None),
                 ("Search for flight receipts", "t", "Search Mail", "flight receipts"),
+                ("Can you search for invoice 0412 here in Mail?", "t", "Search Mail", "invoice 0412"),
                 ("Turn off Bluetooth", "d", None, None),
                 ("What app is open?", "a", None, "Mail"),
+            ],
+        ),
+        (
+            "amazon_shop",
+            "Google Chrome",
+            [
+                LiveAXElement("AXTabButton", "AXTabButton", "Amazon.in: Online Shopping", "", (80, 12, 220, 28)),
+                LiveAXElement("AXTextField", "", "Address and search bar", "", (160, 52, 620, 28)),
+                LiveAXElement("AXSearchField", "", "Search Amazon.in", "Search Amazon.in", (280, 112, 520, 36), in_web_area=True),
+                LiveAXElement("AXButton", "", "Go", "", (804, 112, 44, 36), in_web_area=True),
+                LiveAXElement("AXLink", "", "Returns & Orders", "", (980, 112, 110, 36), in_web_area=True),
+                LiveAXElement("AXButton", "", "Cart", "", (1120, 112, 70, 36), in_web_area=True),
+                LiveAXElement("AXLink", "", "Today's Deals", "", (180, 160, 110, 26), in_web_area=True),
+            ],
+            {},
+            {},
+            [],
+            [
+                ("Can you search for mobiles here in Amazon?", "t", "Search Amazon.in", "mobiles"),
+                ("Search for mobiles here in Amazon", "t", "Search Amazon.in", "mobiles"),
+                ("Search for mouse here", "t", "Search Amazon.in", "mouse"),
+                ("Could you search for wireless headphones on this page?", "t", "Search Amazon.in", "wireless headphones"),
+                ("Hey look up MacBook Air charger here please", "t", "Search Amazon.in", "MacBook Air charger"),
+                ("Search for usb c hub in Amazon", "t", "Search Amazon.in", "usb c hub"),
+                ("Open my cart please", "c", "Cart", None),
+                ("Show my orders", "c", "Returns & Orders", None),
+                ("Turn off Airplane Mode", "d", None, None),
             ],
         ),
         (
@@ -604,14 +946,18 @@ def build_synthetic_everyday_rows(seed: int = 42) -> list[RouterTrainingRow]:
             ],
             {},
             {5: "Wood-Fired Oven", 6: "Gas Tabletop Oven"},
+            ["Wood-Fired Oven · $499.00", "Gas Tabletop Oven · $349.00"],
             [
                 ("Search for pizza ovens", "t", "Search products", "pizza ovens"),
+                ("Can you search for cast iron skillets here?", "t", "Search products", "cast iron skillets"),
                 ("Look up cast iron skillets", "t", "Search products", "cast iron skillets"),
                 ("Open my shopping cart", "c", "Cart", None),
                 ("Click Add to Cart", "q", None, None),
+                ("Can you click Add to Cart?", "q", None, None),
                 ("Click Add to Cart for Wood-Fired Oven", "c", "Add to Cart::Wood-Fired Oven", None),
                 ("Click Add to Cart for Gas Tabletop Oven", "c", "Add to Cart::Gas Tabletop Oven", None),
                 ("Click Track parcel", "d", None, None),
+                ("How much is the Wood-Fired Oven?", "a", None, "$499.00"),
             ],
         ),
         (
@@ -628,12 +974,13 @@ def build_synthetic_everyday_rows(seed: int = 42) -> list[RouterTrainingRow]:
             ],
             {},
             {},
+            [],
             [
                 ("Open Downloads", "c", "Downloads", None),
                 ("Show my downloaded files", "c", "Downloads", None),
-                ("Go to Desktop folder", "c", "Desktop", None),
+                ("Can you go to my Desktop folder?", "c", "Desktop", None),
                 ("Select the invoice PDF", "c", "Invoice 0412.pdf", None),
-                ("Search for kitchen plan", "t", "Search", "kitchen plan"),
+                ("Search for kitchen plan here", "t", "Search", "kitchen plan"),
                 ("Is Budget.numbers in this folder?", "a", None, "Yes"),
             ],
         ),
@@ -649,21 +996,26 @@ def build_synthetic_everyday_rows(seed: int = 42) -> list[RouterTrainingRow]:
             ],
             {4: "1"},
             {},
+            ["Bluetooth", "Now discoverable as Vatsal's MacBook Air"],
             [
                 ("Turn off Bluetooth", "c", "AXSwitch::Bluetooth", None),
+                ("Can you turn the Bluetooth off now?", "c", "AXSwitch::Bluetooth", None),
+                ("Turn my Bluetooth off please", "c", "AXSwitch::Bluetooth", None),
                 ("Go to Appearance settings", "c", "Appearance", None),
                 ("Open Wi-Fi panel", "c", "Wi-Fi", None),
                 ("Is Bluetooth currently on?", "a", None, "Yes"),
+                ("Hey is Bluetooth turned on right now?", "a", None, "Yes"),
             ],
         ),
     ]
 
-    for sid, app_name, elements, val_map, row_map, cases in scenarios:
+    for sid, app_name, elements, val_map, row_map, stxts, cases in scenarios:
         screen = serialize_screen_prefix(
             app_name,
             elements,
             values_map=val_map,
             row_contexts=row_map,
+            static_texts=stxts,
         )
         active_ids = screen.active_element_ids
 
@@ -689,7 +1041,7 @@ def build_synthetic_everyday_rows(seed: int = 42) -> list[RouterTrainingRow]:
                     RouterTrainingRow(
                         task="router",
                         prefix=screen.prefix_text,
-                        suffix=build_router_suffix(req),
+                        suffix=build_router_suffix(req, include_done=include_done),
                         target=r_code,
                         source="synthetic_everyday",
                         screen_id=sid,
@@ -762,13 +1114,561 @@ def build_synthetic_everyday_rows(seed: int = 42) -> list[RouterTrainingRow]:
     return rows
 
 
+def build_multistep_trajectory_rows(
+    seed: int = 42,
+    *,
+    include_done: bool = True,
+    repeat: int = 4,
+) -> list[RouterTrainingRow]:
+    """Generate realistic 2–3 step closed-loop trajectories with `Done so far:` history & `done` (`f`).
+
+    Covers:
+    - System Settings pane navigation -> toggle switch -> `done` (Bluetooth, Wi-Fi, AirDrop, Do Not Disturb, Appearance)
+    - Already-in-desired-state immediate `done`
+    - Cross-app open -> navigate -> toggle -> `done`
+    - Chrome/Amazon in-page search -> results loaded (`done`) & search -> click result -> `done`
+    - Modal / Export / Preferences / Finder / Mail / Slack 2-3 step flows -> `done`.
+    """
+    if not include_done:
+        return []
+    rng = random.Random(seed)
+    rows: list[RouterTrainingRow] = []
+
+    def _find_el(scr: SerializedScreen, spec: str | None) -> str:
+        if spec is None:
+            return NONE_ELEMENT_ID
+        if "::" in spec:
+            a, b = spec.split("::", 1)
+            for e in scr.elements:
+                if e.role == a and e.label == b:
+                    return e.element_id
+                if e.label == a and e.row_context == b:
+                    return e.element_id
+        for e in scr.elements:
+            if e.label == spec:
+                return e.element_id
+        return NONE_ELEMENT_ID
+
+    def _emit_step(
+        scr: SerializedScreen,
+        *,
+        sid: str,
+        req: str,
+        history: Sequence[str],
+        r_code: str,
+        tgt_spec: str | None = None,
+        arg: str | None = None,
+    ) -> None:
+        rows.append(
+            RouterTrainingRow(
+                task="router",
+                prefix=scr.prefix_text,
+                suffix=build_router_suffix(req, history=history, include_done=True),
+                target=r_code,
+                source="synthetic_multistep",
+                screen_id=sid,
+                app_name=scr.app_name,
+                route=CODE_TO_ROUTE[r_code],
+                active_ids=scr.active_element_ids,
+            )
+        )
+        if r_code in ("c", "t"):
+            eid = _find_el(scr, tgt_spec)
+            rows.append(
+                RouterTrainingRow(
+                    task="decide",
+                    prefix=scr.prefix_text,
+                    suffix=build_decide_suffix(req, history=history),
+                    target=eid,
+                    source="synthetic_multistep",
+                    screen_id=sid,
+                    app_name=scr.app_name,
+                    route=CODE_TO_ROUTE[r_code],
+                    active_ids=scr.active_element_ids,
+                )
+            )
+        if r_code in ("t", "o", "p", "s") and arg:
+            rows.append(
+                RouterTrainingRow(
+                    task="argument",
+                    prefix=scr.prefix_text,
+                    suffix=build_argument_suffix(req, CODE_TO_ROUTE[r_code]),
+                    target=arg,
+                    source="synthetic_multistep",
+                    screen_id=sid,
+                    app_name=scr.app_name,
+                    route=CODE_TO_ROUTE[r_code],
+                    active_ids=scr.active_element_ids,
+                )
+            )
+
+    # 1. System Settings sidebar -> toggle switch -> done (multiple toggles & phrasings)
+    sidebar_base = [
+        LiveAXElement("AXSearchField", "", "Search", "", (20, 56, 200, 26)),
+        LiveAXElement("AXRow", "", "Wi-Fi", "", (20, 108, 200, 28)),
+        LiveAXElement("AXRow", "", "Bluetooth", "", (20, 140, 200, 28)),
+        LiveAXElement("AXRow", "", "Network", "", (20, 172, 200, 28)),
+        LiveAXElement("AXRow", "", "Notifications", "", (20, 204, 200, 28)),
+        LiveAXElement("AXRow", "", "Sound", "", (20, 236, 200, 28)),
+        LiveAXElement("AXRow", "", "Focus", "", (20, 268, 200, 28)),
+        LiveAXElement("AXRow", "", "General", "", (20, 300, 200, 28)),
+        LiveAXElement("AXRow", "", "Appearance", "", (20, 332, 200, 28)),
+    ]
+    scr_general = serialize_screen_prefix(
+        "System Settings",
+        sidebar_base + [LiveAXElement("AXButton", "", "About", "", (320, 110, 220, 30))],
+        static_texts=["General", "Software Update", "AirDrop & Handoff"],
+    )
+    scr_chrome_start = serialize_screen_prefix(
+        "Google Chrome",
+        [
+            LiveAXElement("AXTextField", "", "Address and search bar", "", (160, 52, 620, 28)),
+            LiveAXElement("AXButton", "", "Back", "", (20, 52, 28, 28)),
+            LiveAXElement("AXButton", "", "Reload", "", (84, 52, 28, 28)),
+        ],
+        static_texts=["New Tab"],
+    )
+
+    toggle_specs = [
+        (
+            "Bluetooth",
+            "AXSwitch",
+            "Bluetooth",
+            "1",
+            "0",
+            (
+                "Can you turn my Bluetooth off?",
+                "Turn off Bluetooth",
+                "Can you turn the Bluetooth off now?",
+                "Disable Bluetooth please",
+            ),
+            ("Open System Settings and turn off Bluetooth", "Can you open Settings and disable Bluetooth?"),
+        ),
+        (
+            "Wi-Fi",
+            "AXSwitch",
+            "Wi-Fi",
+            "1",
+            "0",
+            ("Turn off Wi-Fi", "Can you turn my Wi-Fi off please?", "Disable Wi-Fi now"),
+            ("Open System Settings and turn off Wi-Fi",),
+        ),
+        (
+            "Focus",
+            "AXCheckBox",
+            "Do Not Disturb",
+            "0",
+            "1",
+            ("Turn on Do Not Disturb", "Can you enable Do Not Disturb?"),
+            ("Open System Settings and turn on Do Not Disturb",),
+        ),
+    ]
+
+    for pane_row, sw_role, sw_label, before_val, after_val, in_app_reqs, cross_app_reqs in toggle_specs:
+        scr_pane_before = serialize_screen_prefix(
+            "System Settings",
+            sidebar_base + [LiveAXElement(sw_role, "AXSwitch" if sw_role == "AXSwitch" else "", sw_label, "", (560, 110, 44, 24))],
+            values_map={len(sidebar_base): before_val},
+            static_texts=[pane_row, f"{sw_label} settings"],
+        )
+        scr_pane_after = serialize_screen_prefix(
+            "System Settings",
+            sidebar_base + [LiveAXElement(sw_role, "AXSwitch" if sw_role == "AXSwitch" else "", sw_label, "", (560, 110, 44, 24))],
+            values_map={len(sidebar_base): after_val},
+            static_texts=[pane_row, f"{sw_label} settings"],
+        )
+        sw_short = "switch" if sw_role == "AXSwitch" else "checkbox"
+        for _ in range(repeat):
+            for req in in_app_reqs:
+                h_row_a = f"clicked {pane_row}"
+                h_row_b = f"clicked {pane_row} [row]"
+                h_row = rng.choice((h_row_a, h_row_b))
+                h_sw = rng.choice((f"clicked {sw_label}", f"clicked {sw_label} [{sw_short}]"))
+                # Step 0: General pane -> click sidebar row
+                _emit_step(scr_general, sid=f"traj_{pane_row.lower()}_s0", req=req, history=[], r_code="c", tgt_spec=f"AXRow::{pane_row}")
+                # Step 1: Target pane (before toggle) -> click switch (NOT done yet!)
+                _emit_step(scr_pane_before, sid=f"traj_{pane_row.lower()}_s1", req=req, history=[h_row], r_code="c", tgt_spec=f"{sw_role}::{sw_label}")
+                # Step 2: Target pane (after toggle) -> `done`!
+                _emit_step(scr_pane_after, sid=f"traj_{pane_row.lower()}_s2", req=req, history=[h_row, h_sw], r_code="f")
+                # Immediate step-0 `done` when switch is ALREADY in desired state!
+                _emit_step(scr_pane_after, sid=f"traj_{pane_row.lower()}_already", req=req, history=[], r_code="f")
+
+            for creq in cross_app_reqs:
+                h_open = "opened System Settings"
+                h_row = f"clicked {pane_row} [row]"
+                h_sw = f"clicked {sw_label} [{sw_short}]"
+                _emit_step(scr_chrome_start, sid=f"traj_cross_{pane_row.lower()}_s0", req=creq, history=[], r_code="o", arg="System Settings")
+                _emit_step(scr_general, sid=f"traj_cross_{pane_row.lower()}_s1", req=creq, history=[h_open], r_code="c", tgt_spec=f"AXRow::{pane_row}")
+                _emit_step(scr_pane_before, sid=f"traj_cross_{pane_row.lower()}_s2", req=creq, history=[h_open, h_row], r_code="c", tgt_spec=f"{sw_role}::{sw_label}")
+                _emit_step(scr_pane_after, sid=f"traj_cross_{pane_row.lower()}_s3", req=creq, history=[h_open, h_row, h_sw], r_code="f")
+
+    # 2. System Settings Appearance -> Dark Mode (2-step + done)
+    scr_appearance_light = serialize_screen_prefix(
+        "System Settings",
+        sidebar_base
+        + [
+            LiveAXElement("AXRadioButton", "", "Light", "", (360, 120, 70, 50), value="1"),
+            LiveAXElement("AXRadioButton", "", "Dark", "", (450, 120, 70, 50), value="0"),
+            LiveAXElement("AXRadioButton", "", "Auto", "", (540, 120, 70, 50), value="0"),
+        ],
+        static_texts=["Appearance"],
+    )
+    scr_appearance_dark = serialize_screen_prefix(
+        "System Settings",
+        sidebar_base
+        + [
+            LiveAXElement("AXRadioButton", "", "Light", "", (360, 120, 70, 50), value="0"),
+            LiveAXElement("AXRadioButton", "", "Dark", "", (450, 120, 70, 50), value="1"),
+            LiveAXElement("AXRadioButton", "", "Auto", "", (540, 120, 70, 50), value="0"),
+        ],
+        static_texts=["Appearance"],
+    )
+    for _ in range(repeat):
+        for req in ("Switch to Dark Mode", "Can you enable Dark Mode here?"):
+            _emit_step(scr_general, sid="traj_dark_s0", req=req, history=[], r_code="c", tgt_spec="AXRow::Appearance")
+            _emit_step(scr_appearance_light, sid="traj_dark_s1", req=req, history=["clicked Appearance [row]"], r_code="c", tgt_spec="AXRadioButton::Dark")
+            _emit_step(scr_appearance_dark, sid="traj_dark_s2", req=req, history=["clicked Appearance [row]", "clicked Dark [radio]"], r_code="f")
+
+    # 3. Chrome / Amazon search -> results (`done`) and search -> click first product -> `done`
+    scr_amz_home = serialize_screen_prefix(
+        "Google Chrome",
+        [
+            LiveAXElement("AXTabButton", "AXTabButton", "Amazon.in", "", (80, 12, 160, 28)),
+            LiveAXElement("AXTextField", "", "Address and search bar", "", (160, 52, 620, 28)),
+            LiveAXElement("AXSearchField", "", "Search Amazon.in", "", (280, 112, 520, 36), in_web_area=True),
+            LiveAXElement("AXButton", "", "Cart", "", (1120, 112, 70, 36), in_web_area=True),
+        ],
+    )
+    scr_amz_results = serialize_screen_prefix(
+        "Google Chrome",
+        [
+            LiveAXElement("AXTabButton", "AXTabButton", "Amazon.in : mobiles", "", (80, 12, 200, 28)),
+            LiveAXElement("AXSearchField", "", "Search Amazon.in", "", (280, 112, 520, 36), in_web_area=True, value="mobiles"),
+            LiveAXElement("AXLink", "", "Apple iPhone 16 (128 GB) - Black", "", (320, 260, 420, 28), in_web_area=True, is_heading_link=True),
+            LiveAXElement("AXLink", "", "Samsung Galaxy S25 5G", "", (320, 420, 420, 28), in_web_area=True, is_heading_link=True),
+            LiveAXElement("AXButton", "", "Add to Cart", "", (320, 320, 120, 32), in_web_area=True, row_context="Apple iPhone 16"),
+        ],
+        static_texts=["1-16 of over 4,000 results for mobiles", "₹79,900"],
+    )
+    scr_amz_pdp = serialize_screen_prefix(
+        "Google Chrome",
+        [
+            LiveAXElement("AXTabButton", "AXTabButton", "Apple iPhone 16 (128 GB) - Black", "", (80, 12, 260, 28)),
+            LiveAXElement("AXButton", "", "Add to Cart", "", (920, 320, 180, 36), in_web_area=True),
+            LiveAXElement("AXButton", "", "Buy Now", "", (920, 368, 180, 36), in_web_area=True),
+        ],
+        static_texts=["Apple iPhone 16 (128 GB) - Black", "₹79,900", "In stock"],
+    )
+    for _ in range(repeat):
+        for sreq in ("Can you search for mobiles here in Amazon?", "Search for mobiles here"):
+            _emit_step(scr_amz_home, sid="traj_amz_s0", req=sreq, history=[], r_code="t", tgt_spec="Search Amazon.in", arg="mobiles")
+            _emit_step(scr_amz_results, sid="traj_amz_s1", req=sreq, history=["typed 'mobiles'"], r_code="f")
+        for creq in ("Search for mobiles here and open Apple iPhone 16", "Search for mobiles and click the first result"):
+            _emit_step(scr_amz_home, sid="traj_amz2_s0", req=creq, history=[], r_code="t", tgt_spec="Search Amazon.in", arg="mobiles")
+            _emit_step(scr_amz_results, sid="traj_amz2_s1", req=creq, history=["typed 'mobiles'"], r_code="c", tgt_spec="Apple iPhone 16 (128 GB) - Black")
+            _emit_step(scr_amz_pdp, sid="traj_amz2_s2", req=creq, history=["typed 'mobiles'", "clicked Apple iPhone 16 (128 GB) - Black [link]"], r_code="f")
+
+    # 4. Modal / Export Save dialog flow & Finder 2-step & Slack 2-step
+    scr_doc = serialize_screen_prefix(
+        "Preview",
+        [
+            LiveAXElement("AXButton", "", "Export", "", (100, 44, 70, 28)),
+            LiveAXElement("AXButton", "", "Share", "", (180, 44, 70, 28)),
+            LiveAXElement("AXButton", "", "Markup", "", (260, 44, 70, 28)),
+        ],
+        static_texts=["Q4_Report.pdf", "Page 1 of 6"],
+    )
+    scr_save_modal = serialize_screen_prefix(
+        "Preview",
+        [
+            LiveAXElement("AXTextField", "", "Export As", "", (320, 180, 260, 24), value="Q4_Report.pdf"),
+            LiveAXElement("AXPopUpButton", "", "Format", "", (320, 220, 180, 24)),
+            LiveAXElement("AXButton", "", "Cancel", "", (420, 300, 80, 28)),
+            LiveAXElement("AXButton", "", "Save", "", (510, 300, 80, 28)),
+        ],
+        static_texts=["Export Document"],
+    )
+    scr_finder_recents = serialize_screen_prefix(
+        "Finder",
+        [
+            LiveAXElement("AXRow", "", "Recents", "", (20, 120, 160, 26)),
+            LiveAXElement("AXRow", "", "Desktop", "", (20, 150, 160, 26)),
+            LiveAXElement("AXRow", "", "Downloads", "", (20, 180, 160, 26)),
+            LiveAXElement("AXRow", "", "Notes.txt", "", (220, 160, 300, 26)),
+        ],
+    )
+    scr_finder_dl = serialize_screen_prefix(
+        "Finder",
+        [
+            LiveAXElement("AXRow", "", "Recents", "", (20, 120, 160, 26)),
+            LiveAXElement("AXRow", "", "Desktop", "", (20, 150, 160, 26)),
+            LiveAXElement("AXRow", "", "Downloads", "", (20, 180, 160, 26)),
+            LiveAXElement("AXRow", "", "Invoice 0412.pdf", "", (220, 160, 300, 26)),
+        ],
+    )
+    scr_slack = serialize_screen_prefix(
+        "Slack",
+        [
+            LiveAXElement("AXRow", "", "#general", "", (20, 140, 180, 26)),
+            LiveAXElement("AXRow", "", "#engineering", "", (20, 170, 180, 26)),
+            LiveAXElement("AXTextArea", "", "Message #general", "", (240, 680, 600, 44)),
+        ],
+    )
+    scr_slack_eng = serialize_screen_prefix(
+        "Slack",
+        [
+            LiveAXElement("AXRow", "", "#general", "", (20, 140, 180, 26)),
+            LiveAXElement("AXRow", "", "#engineering", "", (20, 170, 180, 26)),
+            LiveAXElement("AXTextArea", "", "Message #engineering", "", (240, 680, 600, 44)),
+        ],
+        static_texts=["#engineering", "CI pipeline passed"],
+    )
+    for _ in range(repeat):
+        req_exp = "Click Export and then click Save"
+        _emit_step(scr_doc, sid="traj_modal_s0", req=req_exp, history=[], r_code="c", tgt_spec="Export")
+        _emit_step(scr_save_modal, sid="traj_modal_s1", req=req_exp, history=["clicked Export [button]"], r_code="c", tgt_spec="Save")
+        _emit_step(scr_doc, sid="traj_modal_s2", req=req_exp, history=["clicked Export [button]", "clicked Save [button]"], r_code="f")
+
+        req_dl = "Go to Downloads and select Invoice 0412.pdf"
+        _emit_step(scr_finder_recents, sid="traj_finder_s0", req=req_dl, history=[], r_code="c", tgt_spec="Downloads")
+        _emit_step(scr_finder_dl, sid="traj_finder_s1", req=req_dl, history=["clicked Downloads [row]"], r_code="c", tgt_spec="Invoice 0412.pdf")
+        _emit_step(scr_finder_dl, sid="traj_finder_s2", req=req_dl, history=["clicked Downloads [row]", "clicked Invoice 0412.pdf [row]"], r_code="f")
+
+        req_sl = "Open Slack and go to #engineering"
+        _emit_step(scr_chrome_start, sid="traj_slack_s0", req=req_sl, history=[], r_code="o", arg="Slack")
+        _emit_step(scr_slack, sid="traj_slack_s1", req=req_sl, history=["opened Slack"], r_code="c", tgt_spec="#engineering")
+        _emit_step(scr_slack_eng, sid="traj_slack_s2", req=req_sl, history=["opened Slack", "clicked #engineering [row]"], r_code="f")
+
+    rng.shuffle(rows)
+    return rows
+
+
+def build_ocr_and_state_qa_rows(
+    seed: int = 42,
+    *,
+    include_done: bool = True,
+    repeat: int = 3,
+) -> list[RouterTrainingRow]:
+    """Generate `Visible text:` OCR-style Screen Q&A & switch-state Q&A rows (Chrome, PDFs, images, settings)."""
+    rng = random.Random(seed)
+    rows: list[RouterTrainingRow] = []
+
+    qa_screens: list[tuple[str, str, list[LiveAXElement], list[str], list[tuple[str, str]]]] = [
+        (
+            "ocr_amazon_product",
+            "Google Chrome",
+            [],  # Sparse/empty AX tree just like real Chrome web pages!
+            [
+                "Apple MacBook Air 13-inch (M4, 16GB RAM, 256GB SSD)",
+                "4.8 out of 5 stars · 1,245 ratings",
+                "Price: $999.00 · List Price: $1,099.00 (Save $100)",
+                "In Stock · FREE delivery Tomorrow, Dec 25",
+                "Ships from and sold by Amazon.com",
+            ],
+            [
+                ("What is the price of this MacBook Air?", "$999.00"),
+                ("How much does this cost?", "$999.00"),
+                ("Is this item in stock?", "Yes, it is in stock."),
+                ("When will it be delivered?", "Tomorrow, Dec 25"),
+                ("What is the star rating?", "4.8 out of 5 stars"),
+            ],
+        ),
+        (
+            "ocr_flipkart_mobile",
+            "Google Chrome",
+            [LiveAXElement("AXButton", "", "Back", "", (16, 48, 28, 28))],
+            [
+                "Google Pixel 9 Pro (Obsidian, 256 GB)",
+                "₹89,999 · ₹1,09,999 · 18% off",
+                "Only 2 left in stock",
+                "Delivery by Saturday, Dec 27 · Free Delivery",
+            ],
+            [
+                ("What's the price shown here?", "₹89,999"),
+                ("What discount is shown?", "18% off"),
+                ("How many are left in stock?", "Only 2 left in stock."),
+            ],
+        ),
+        (
+            "ocr_error_banner",
+            "Google Chrome",
+            [],
+            [
+                "Cloud Console · Deployments",
+                "Deployment failed · Error 502 Bad Gateway",
+                "Upstream service api-prod-east timed out after 30s",
+                "Build #4821 · Commit a9c4f2b · Retrying in 15s",
+            ],
+            [
+                ("What does this error say?", "Error 502 Bad Gateway: Upstream service api-prod-east timed out after 30s."),
+                ("What is the error code?", "502 Bad Gateway"),
+                ("Which build failed?", "Build #4821"),
+                ("Why did the deployment fail?", "Upstream service api-prod-east timed out after 30s."),
+            ],
+        ),
+        (
+            "ocr_pdf_invoice",
+            "Preview",
+            [],  # PDF viewer exposes 0 interactive AX elements!
+            [
+                "INVOICE #INV-2026-0842",
+                "Acme Cloud Infrastructure Inc.",
+                "Bill To: Vatsal Patel",
+                "Subtotal: $1,350.00 · Tax: $70.50",
+                "Total Due: $1,420.50",
+                "Due Date: Jan 15, 2027 · Status: Unpaid",
+            ],
+            [
+                ("What is the total amount due?", "$1,420.50"),
+                ("What is the invoice number?", "INV-2026-0842"),
+                ("When is this invoice due?", "Jan 15, 2027"),
+                ("Has this invoice been paid?", "No, its status is Unpaid."),
+            ],
+        ),
+        (
+            "ocr_flight_boarding",
+            "Preview",
+            [],
+            [
+                "BOARDING PASS · Flight AI 183",
+                "DEL (New Delhi) -> SFO (San Francisco)",
+                "Departure: 02:45 AM · Gate: B14 · Seat: 14A",
+                "Boarding Group 2 · Status: On Time",
+            ],
+            [
+                ("What gate is my flight at?", "Gate B14"),
+                ("What is my seat number?", "14A"),
+                ("Is the flight on time?", "Yes, it is On Time."),
+                ("What time does the flight depart?", "02:45 AM"),
+            ],
+        ),
+        (
+            "ocr_ci_terminal",
+            "Terminal",
+            [],
+            [
+                "FAILED tests/test_auth.py::test_token_refresh",
+                "AssertionError: expected status 200, got 401 Unauthorized",
+                "1 failed, 94 passed in 12.4s",
+            ],
+            [
+                ("Which test failed?", "tests/test_auth.py::test_token_refresh"),
+                ("What was the failure reason?", "AssertionError: expected status 200, got 401 Unauthorized."),
+                ("How many tests passed?", "94"),
+            ],
+        ),
+        (
+            "state_settings_toggles",
+            "System Settings",
+            [
+                LiveAXElement("AXSwitch", "AXSwitch", "Wi-Fi", "", (560, 100, 44, 24), value="on"),
+                LiveAXElement("AXSwitch", "AXSwitch", "Bluetooth", "", (560, 140, 44, 24), value="off"),
+                LiveAXElement("AXCheckBox", "", "Auto-Update", "", (560, 180, 24, 24), value="on"),
+                LiveAXElement("AXSwitch", "AXSwitch", "AirDrop", "", (560, 220, 44, 24), value="off"),
+            ],
+            ["Network & Connectivity", "Connected to Home-5GHz"],
+            [
+                ("Is Wi-Fi currently on?", "Yes"),
+                ("Is Bluetooth turned on right now?", "No"),
+                ("Can you tell me if AirDrop is enabled?", "No"),
+                ("Is Auto-Update enabled?", "Yes"),
+                ("Which Wi-Fi network am I connected to?", "Home-5GHz"),
+            ],
+        ),
+    ]
+
+    for sid, app_name, els, stxts, qa_pairs in qa_screens:
+        ser = serialize_screen_prefix(app_name, els, static_texts=stxts)
+        for _ in range(repeat):
+            for q_text, a_text in qa_pairs:
+                rows.append(
+                    RouterTrainingRow(
+                        task="router",
+                        prefix=ser.prefix_text,
+                        suffix=build_router_suffix(q_text, include_done=include_done),
+                        target="a",
+                        source="synthetic_ocr_qa",
+                        screen_id=sid,
+                        app_name=app_name,
+                        route="answer",
+                        active_ids=ser.active_element_ids,
+                    )
+                )
+                rows.append(
+                    RouterTrainingRow(
+                        task="answer",
+                        prefix=ser.prefix_text,
+                        suffix=build_answer_suffix(q_text),
+                        target=a_text,
+                        source="synthetic_ocr_qa",
+                        screen_id=sid,
+                        app_name=app_name,
+                        route="answer",
+                        active_ids=ser.active_element_ids,
+                    )
+                )
+
+    rng.shuffle(rows)
+    return rows
+
+
+def _extract_uipad_screen_key(screen_id: str) -> str | None:
+    """Normalize any UiPad `screen_id` (`uipad_*`, `uipad_qa_*`, `uipad_test_*`) to `<app>_<sid>`."""
+    for pref in ("uipad_test_qa_", "uipad_test_", "uipad_qa_", "uipad_"):
+        if screen_id.startswith(pref):
+            return screen_id[len(pref) :].lower()
+    return None
+
+
+def verify_no_uipad_leak(
+    train_rows: Sequence[RouterTrainingRow],
+    val_rows: Sequence[RouterTrainingRow],
+    test_rows: Sequence[RouterTrainingRow],
+    *,
+    test_screen_keys: set[tuple[str, str]] | None = None,
+) -> dict[str, Any]:
+    """Assert strict zero-overlap between held-out UiPad test screens and train/val splits."""
+    test_keys: set[str] = set()
+    test_prefixes: set[str] = set()
+    for r in test_rows:
+        k = _extract_uipad_screen_key(r.screen_id)
+        if k:
+            test_keys.add(k)
+        test_prefixes.add(r.prefix)
+    if test_screen_keys:
+        for app_low, sid in test_screen_keys:
+            test_keys.add(f"{app_low.lower()}_{sid.lower()}")
+
+    leaked_keys: set[str] = set()
+    leaked_prefixes = 0
+    for split_rows in (train_rows, val_rows):
+        for r in split_rows:
+            k = _extract_uipad_screen_key(r.screen_id)
+            if k and k in test_keys:
+                leaked_keys.add(k)
+            if r.source.startswith("uipad") and r.prefix in test_prefixes:
+                leaked_prefixes += 1
+
+    if leaked_keys or leaked_prefixes > 0:
+        raise AssertionError(
+            f"UiPad test split leak detected! leaked_keys={sorted(leaked_keys)[:5]}, "
+            f"leaked_prefixes={leaked_prefixes}"
+        )
+    return {
+        "passed": True,
+        "heldout_uipad_test_keys": len(test_keys),
+        "overlap_screens": 0,
+        "overlap_prefixes": 0,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Hugging Face Loaders (Screen2AX-Tree, UiPad, oasst1)
 # ---------------------------------------------------------------------------
 
 
 def _fetch_url_text(url: str, *, timeout: int = 20) -> str:
-    req = urllib.request.Request(url, headers={"User-Agent": "mantis-phase10/1.0"})
+    req = urllib.request.Request(url, headers={"User-Agent": "mantis-phase12/2.0"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return resp.read().decode("utf-8", errors="replace")
 
@@ -903,15 +1803,17 @@ def _load_oasst1_replay(*, max_rows: int = 1000, seed: int = 42) -> list[RouterT
     return out
 
 
-def build_phase10_router_corpus(
+def build_router_v2_corpus(
     output_dir: str | Path,
     *,
     seed: int = 42,
     max_screen2ax: int = 1200,
     max_oasst1: int = 1000,
     max_clicks_per_screen: int = 5,
+    uipad_qa_upsample: int = 3,
+    include_done: bool = True,
 ) -> dict[str, Any]:
-    """Build & save leak-free `train.jsonl`, `val.jsonl`, and frozen `eval_uipad_test.jsonl`."""
+    """Build & save leak-free Router v2 `train.jsonl`, `val.jsonl`, and frozen `eval_uipad_test.jsonl`."""
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     rng = random.Random(seed)
@@ -971,6 +1873,7 @@ def build_phase10_router_corpus(
     n_val = max(20, int(round(len(train_screens) * 0.06)))
     val_screen_list = train_screens[:n_val]
     train_screen_list = train_screens[n_val:]
+    val_screen_ids = {sid for sid, _, _ in val_screen_list}
 
     train_rows: list[RouterTrainingRow] = []
     val_rows: list[RouterTrainingRow] = []
@@ -985,6 +1888,7 @@ def build_phase10_router_corpus(
                 other_labels=unique_label_pool[:500],
                 rng=rng,
                 max_clicks_per_screen=max_clicks_per_screen,
+                include_done=include_done,
             )
         )
 
@@ -997,10 +1901,12 @@ def build_phase10_router_corpus(
                 other_labels=unique_label_pool[:500],
                 rng=rng,
                 max_clicks_per_screen=3,
+                include_done=include_done,
             )
         )
 
-    # Add UiPad train Q&A rows (strictly excluding test screens)
+    # Add UiPad train Q&A rows (strictly excluding test screens AND val screens; upsampled for stronger QA!)
+    qa_repeat = max(1, int(uipad_qa_upsample))
     for q in uipad_train_qs:
         key = ((q.get("App name") or "").strip().lower(), (q.get("Screen id") or "").strip())
         if key in test_screen_keys or key not in uipad_train_screens_by_key:
@@ -1011,36 +1917,42 @@ def build_phase10_router_corpus(
         if not q_text or not a_text or a_type == "coordinate":
             continue
         ser = uipad_train_screens_by_key[key]
+        raw_sid = f"uipad_{key[0]}_{key[1]}"
         sid = f"uipad_qa_{key[0]}_{key[1]}"
-        train_rows.append(
-            RouterTrainingRow(
-                task="router",
-                prefix=ser.prefix_text,
-                suffix=build_router_suffix(q_text),
-                target="a",
-                source="uipad_qa_train",
-                screen_id=sid,
-                app_name=ser.app_name,
-                route="answer",
-                active_ids=ser.active_element_ids,
+        target_bucket = val_rows if raw_sid in val_screen_ids else train_rows
+        reps = 1 if raw_sid in val_screen_ids else qa_repeat
+        for _ in range(reps):
+            target_bucket.append(
+                RouterTrainingRow(
+                    task="router",
+                    prefix=ser.prefix_text,
+                    suffix=build_router_suffix(q_text, include_done=include_done),
+                    target="a",
+                    source="uipad_qa_train",
+                    screen_id=sid,
+                    app_name=ser.app_name,
+                    route="answer",
+                    active_ids=ser.active_element_ids,
+                )
             )
-        )
-        train_rows.append(
-            RouterTrainingRow(
-                task="answer",
-                prefix=ser.prefix_text,
-                suffix=build_answer_suffix(q_text),
-                target=a_text,
-                source="uipad_qa_train",
-                screen_id=sid,
-                app_name=ser.app_name,
-                route="answer",
-                active_ids=ser.active_element_ids,
+            target_bucket.append(
+                RouterTrainingRow(
+                    task="answer",
+                    prefix=ser.prefix_text,
+                    suffix=build_answer_suffix(q_text),
+                    target=a_text,
+                    source="uipad_qa_train",
+                    screen_id=sid,
+                    app_name=ser.app_name,
+                    route="answer",
+                    active_ids=ser.active_element_ids,
+                )
             )
-        )
 
-    # Add synthetic everyday macOS rows + oasst1 general chat replay to train
-    train_rows.extend(build_synthetic_everyday_rows(seed=seed))
+    # Add Router v2 synthetic everyday, multi-step history+done trajectories, OCR/state Q&A, and oasst1 replay
+    train_rows.extend(build_synthetic_everyday_rows(seed=seed, include_done=include_done))
+    train_rows.extend(build_multistep_trajectory_rows(seed=seed + 1, include_done=include_done))
+    train_rows.extend(build_ocr_and_state_qa_rows(seed=seed + 2, include_done=include_done))
     train_rows.extend(_load_oasst1_replay(max_rows=max_oasst1, seed=seed))
     rng.shuffle(train_rows)
 
@@ -1056,6 +1968,7 @@ def build_phase10_router_corpus(
                 rng=eval_rng,
                 max_clicks_per_screen=3,
                 include_templates=True,
+                include_done=include_done,
             )
         )
     for q in uipad_test_qs:
@@ -1073,7 +1986,7 @@ def build_phase10_router_corpus(
             RouterTrainingRow(
                 task="router",
                 prefix=ser.prefix_text,
-                suffix=build_router_suffix(q_text),
+                suffix=build_router_suffix(q_text, include_done=include_done),
                 target="a",
                 source="uipad_qa_test",
                 screen_id=sid,
@@ -1095,6 +2008,11 @@ def build_phase10_router_corpus(
                 active_ids=ser.active_element_ids,
             )
         )
+
+    # Mandatory zero-leak verification before persisting files
+    leak_audit = verify_no_uipad_leak(
+        train_rows, val_rows, test_rows, test_screen_keys=test_screen_keys
+    )
 
     def _write_jsonl(path: Path, items: Sequence[RouterTrainingRow]) -> None:
         with path.open("w", encoding="utf-8") as f:
@@ -1114,7 +2032,10 @@ def build_phase10_router_corpus(
         }
 
     manifest = {
+        "schema_version": "v2" if include_done else "v1",
+        "supports_done": bool(include_done),
         "seed": seed,
+        "leak_check": leak_audit,
         "screens": {
             "screen2ax_loaded": len(s2ax_trees),
             "uipad_train_screens": len(uipad_train_screens_by_key),
@@ -1130,3 +2051,23 @@ def build_phase10_router_corpus(
     }
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     return manifest
+
+
+def build_phase10_router_corpus(
+    output_dir: str | Path,
+    *,
+    seed: int = 42,
+    max_screen2ax: int = 1200,
+    max_oasst1: int = 1000,
+    max_clicks_per_screen: int = 5,
+    include_done: bool = True,
+) -> dict[str, Any]:
+    """Backward-compatible entrypoint delegating to `build_router_v2_corpus`."""
+    return build_router_v2_corpus(
+        output_dir,
+        seed=seed,
+        max_screen2ax=max_screen2ax,
+        max_oasst1=max_oasst1,
+        max_clicks_per_screen=max_clicks_per_screen,
+        include_done=include_done,
+    )

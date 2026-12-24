@@ -35,6 +35,10 @@ from mantis.runner.ax_serializer import (
     ELEMENT_IDS,
     NONE_ELEMENT_ID,
     ROUTE_CODES,
+    ROUTE_CODES_V1,
+    ROUTE_CODES_V2,
+    ROUTER_SCHEMA_V1,
+    ROUTER_SCHEMA_V2,
     VERIFY_LABELS,
     SerializedAXElement,
     SerializedScreen,
@@ -269,7 +273,7 @@ def load_mlx_router_language_model(bundle_dir: Path) -> tuple[Any, dict[str, Any
 
 
 class MantisMLXRouter:
-    """Resident 4-bit MLX Semantic 1-Token AX Router & Element Decider (~0.45 GB weights)."""
+    """Resident 4-bit MLX Semantic 1-Token AX Router & Element Decider (`0.8B` v1 / `2B` v2)."""
 
     def __init__(
         self,
@@ -293,6 +297,32 @@ class MantisMLXRouter:
         self.load_time_s = round(time.perf_counter() - t0, 3)
         self.weights_active_gb = round(mx.get_active_memory() / 1e9, 3)
 
+        # Auto-detect v2 (`f=done`) vs legacy Phase 10 v1 (8 routes) from manifest for backward compatibility
+        manifest_path = self.bundle_dir / "mantis_router_manifest.json"
+        self.manifest: dict[str, Any] = (
+            json.loads(manifest_path.read_text(encoding="utf-8"))
+            if manifest_path.is_file()
+            else {}
+        )
+        if "supports_done" in self.manifest:
+            self.supports_done: bool = bool(self.manifest["supports_done"])
+        elif "route_codes" in self.manifest:
+            self.supports_done = "f" in self.manifest["route_codes"]
+        elif self.manifest.get("format") == "mantis_router_mlx_v1":
+            self.supports_done = False
+        else:
+            self.supports_done = True
+
+        self.route_codes: tuple[str, ...] = (
+            tuple(str(c) for c in self.manifest["route_codes"])
+            if self.manifest.get("route_codes")
+            else (ROUTE_CODES_V2 if self.supports_done else ROUTE_CODES_V1)
+        )
+        self.schema_version: str = str(
+            self.manifest.get("schema_version")
+            or (ROUTER_SCHEMA_V2 if self.supports_done else ROUTER_SCHEMA_V1)
+        )
+
         self._eos_ids: set[int] = set()
         for tok_str in ("<|im_end|>", "<|endoftext|>"):
             tid = self.tokenizer.convert_tokens_to_ids(tok_str)
@@ -301,8 +331,8 @@ class MantisMLXRouter:
         if getattr(self.tokenizer, "eos_token_id", None) is not None:
             self._eos_ids.add(int(self.tokenizer.eos_token_id))
 
-        # Precompute exact single-token IDs for routes, element IDs, none, and yes/no
-        self._route_tok_ids: dict[str, int] = self._resolve_single_tokens(ROUTE_CODES)
+        # Precompute exact single-token IDs for active routes, element IDs, none, and yes/no
+        self._route_tok_ids: dict[str, int] = self._resolve_single_tokens(self.route_codes)
         self._elem_tok_ids: dict[str, int] = self._resolve_single_tokens(
             (*ELEMENT_IDS, NONE_ELEMENT_ID)
         )
@@ -436,7 +466,9 @@ class MantisMLXRouter:
         route_threshold: float = 0.80,
     ) -> RouterDecision:
         ser = screen or serialize_screen_prefix(app_name, elements, query=request)
-        suffix = build_router_suffix(request, history=history)
+        suffix = build_router_suffix(
+            request, history=history, include_done=self.supports_done
+        )
         with self._mlx_lock:
             code_probs, hit, timings = self._score_suffix_unlocked(ser, suffix, self._route_tok_ids)
         best_code, best_prob = max(code_probs.items(), key=lambda kv: kv[1])

@@ -1,13 +1,14 @@
-"""Phase 10 — Compact AX Tree Serializer & Shared 1-Token Prompt Schema.
+"""Phase 10 / 12 — Compact AX Tree Serializer & Shared 1-Token Prompt Schema.
 
 Provides a single deterministic representation shared identically by:
-1. Phase 10 training/eval data generation (`Screen2AX-Tree`, `UiPad`, synthetic macOS screens)
-2. PyTorch Colab training (`Qwen3_5ForCausalLM`)
+1. Router v1/v2 training/eval data generation (`Screen2AX-Tree`, `UiPad`, synthetic macOS screens)
+2. PyTorch Colab training (`Qwen3_5ForCausalLM` 0.8B / 2B)
 3. Local M4 Air 4-bit MLX runtime (`MantisMLXRouter`) with shared screen-prefix KV caching.
 
-All decision targets are guaranteed to be single tokens in Qwen3.5's tokenizer:
-- 8 route codes: `c` (click), `p` (press), `t` (type), `s` (scroll), `o` (open),
-  `a` (answer), `d` (decline), `q` (ask)
+All decision targets are guaranteed to be single tokens in Qwen3.5's tokenizer (`0.8B` & `2B`):
+- 9 route codes (v2): `c` (click), `p` (press), `t` (type), `s` (scroll), `o` (open),
+  `a` (answer), `d` (decline), `q` (ask), `f` (done)
+  (v1 bundles automatically use the 8-route subset without `f` for full backward compatibility.)
 - 51 element IDs: `A`–`Z` (26) + `a`–`z` without `n` (25), plus `none` (1 token)
 - 2 verify labels: `yes`, `no`
 """
@@ -21,7 +22,11 @@ from typing import Any, Mapping, Sequence
 
 from mantis.runner.ax_grounding import INPUT_ROLES, INTERACTIVE_ROLES, TOGGLE_ROLES, LiveAXElement
 
-ROUTE_CODES: tuple[str, ...] = ("c", "p", "t", "s", "o", "a", "d", "q")
+ROUTER_SCHEMA_V1: str = "v1"
+ROUTER_SCHEMA_V2: str = "v2"
+ROUTE_CODES_V1: tuple[str, ...] = ("c", "p", "t", "s", "o", "a", "d", "q")
+ROUTE_CODES_V2: tuple[str, ...] = ("c", "p", "t", "s", "o", "a", "d", "q", "f")
+ROUTE_CODES: tuple[str, ...] = ROUTE_CODES_V2
 
 CODE_TO_ROUTE: dict[str, str] = {
     "c": "click",
@@ -32,6 +37,7 @@ CODE_TO_ROUTE: dict[str, str] = {
     "a": "answer",
     "d": "decline",
     "q": "ask",
+    "f": "done",
 }
 ROUTE_TO_CODE: dict[str, str] = {v: k for k, v in CODE_TO_ROUTE.items()}
 
@@ -394,6 +400,9 @@ def serialize_screen_prefix(
     row_contexts: Mapping[int, str] | None = None,
     static_texts: Sequence[str] = (),
     max_elements: int = MAX_ROUTER_ELEMENTS,
+    max_static_texts: int = 24,
+    max_static_text_chars: int = 96,
+    max_static_summary_chars: int = 1200,
 ) -> SerializedScreen:
     """Serialize live or dataset AX elements into the shared screen prompt prefix."""
     clean_app = _clean_placeholder_str(app_name) or "macOS App"
@@ -432,7 +441,23 @@ def serialize_screen_prefix(
     screen_body = "\n".join(lines) if lines else "(no interactive elements)"
     summary = ""
     if static_texts:
-        clean_st = [_clean_placeholder_str(t)[:60] for t in static_texts if _clean_placeholder_str(t)][:12]
+        clean_st: list[str] = []
+        seen_st: set[str] = set()
+        total_len = 0
+        for raw_t in static_texts:
+            ct = _clean_placeholder_str(raw_t)[:max_static_text_chars]
+            if not ct:
+                continue
+            key = ct.lower()
+            if key in seen_st:
+                continue
+            if clean_st and total_len + len(ct) + 3 > max_static_summary_chars:
+                break
+            seen_st.add(key)
+            clean_st.append(ct)
+            total_len += len(ct) + 3
+            if len(clean_st) >= max_static_texts:
+                break
         if clean_st:
             summary = " | ".join(clean_st)
 
@@ -464,11 +489,26 @@ def _format_history_block(history: Sequence[str]) -> str:
     return "\nDone so far: " + " ; ".join(recent)
 
 
-def build_router_suffix(request: str, *, history: Sequence[str] = ()) -> str:
+def build_router_suffix(
+    request: str,
+    *,
+    history: Sequence[str] = (),
+    include_done: bool = True,
+) -> str:
     hist = _format_history_block(history)
+    if include_done:
+        task_line = (
+            "Task: Route to one code (c=click, p=press, t=type, s=scroll, o=open, "
+            "a=answer, d=decline, q=ask, f=done).\n"
+        )
+    else:
+        task_line = (
+            "Task: Route to one code (c=click, p=press, t=type, s=scroll, o=open, "
+            "a=answer, d=decline, q=ask).\n"
+        )
     return (
         f"{hist}\nRequest: {request.strip()}\n"
-        "Task: Route to one code (c=click, p=press, t=type, s=scroll, o=open, a=answer, d=decline, q=ask).\n"
+        f"{task_line}"
         "Answer:<|im_end|>\n<|im_start|>assistant\n"
     )
 

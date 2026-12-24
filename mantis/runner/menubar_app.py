@@ -31,7 +31,7 @@ from typing import Any
 from mantis.mlx.router_runtime import MantisMLXRouter
 from mantis.mlx.runtime import MantisMLXPointer
 from mantis.runner.ax_grounding import get_live_ax_cache
-from mantis.runner.cli import _resolve_default_bundle
+from mantis.runner.cli import _resolve_default_bundle, _resolve_default_router_bundle
 from mantis.runner.executor import MantisEverydayRunner, TaskExecutionReport
 from mantis.runner.hotkey_tap import GlobalHotkeyTap, KEYCODE_RIGHT_OPTION
 from mantis.runner.macos_os import (
@@ -401,18 +401,21 @@ def build_answer_card_state(
         }
 
     # Show compact summary card for multi-step completions or live undoable actions
+    action_steps = [s for s in steps if s.kind != "done"]
+    display_steps = action_steps or list(steps)
     mutated = any(
         s.status == "ok" and s.kind in ("click", "type", "fill_field", "hotkey", "contextual_search")
-        for s in steps
+        for s in action_steps
     )
-    if len(steps) > 1 or (mutated and not report.dry_run):
-        lines = [f"{i + 1}. {s.detail[:64]}" for i, s in enumerate(steps[-3:])]
+    if len(action_steps) > 1 or (mutated and not report.dry_run) or (not action_steps and last.kind == "done"):
+        lines = [f"{i + 1}. {s.detail[:64]}" for i, s in enumerate(display_steps[-3:])]
+        n_actions = len(action_steps)
         return {
             "visible": True,
             "kind": "done" if report.succeeded else "error",
             "title": (
-                f"Done ({len(steps)} steps) · {app_chip}"
-                if len(steps) > 1 and app_chip
+                f"Done ({n_actions} steps) · {app_chip}"
+                if n_actions > 1 and app_chip
                 else (f"Done · {app_chip}" if app_chip else "Done")
             ),
             "body": "\n".join(lines),
@@ -1349,21 +1352,23 @@ def run_menubar_app(
                 self.transcriber = transcriber
                 self.stt_ready = True
 
-                # 2. Load Mantis 6-bit visual pointer (~0.82 GB) + optional Phase 10 4-bit semantic AX router (~0.45 GB)
+                # 2. Load Mantis 6-bit visual pointer (~0.82 GB) + auto-discovered Router v2 (2B) / v1 (0.8B)
                 pointer = MantisMLXPointer(self.bundle_dir, mlx_lock=self._mlx_lock)
                 pointer.warmup()
                 router: MantisMLXRouter | None = None
-                default_router_dir = (
-                    Path(__file__).resolve().parent.parent.parent
-                    / "artifacts"
-                    / "phase10"
-                    / "mantis-router-qwen3.5-0.8b-4bit"
-                )
-                if (default_router_dir / "mantis_router_manifest.json").is_file():
+                repo_root = Path(__file__).resolve().parent.parent.parent
+                default_router_dir = _resolve_default_router_bundle(base_dir=repo_root)
+                if default_router_dir is not None:
                     try:
                         router = MantisMLXRouter(default_router_dir, mlx_lock=self._mlx_lock)
                         router.warmup()
-                    except Exception:
+                        _trace(
+                            f"router loaded dir={default_router_dir.name} "
+                            f"schema={router.schema_version} supports_done={router.supports_done} "
+                            f"weights_gb={router.weights_active_gb}"
+                        )
+                    except Exception as exc:
+                        _trace(f"router load failed ({default_router_dir}): {type(exc).__name__}: {exc}")
                         router = None
                 self.router = router
                 profile = UserProfile.load(self.profile_path)
