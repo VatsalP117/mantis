@@ -40,7 +40,7 @@ from mantis.runner.ax_grounding import (
     resolve_live_contextual_search_field,
     select_ax_candidate_near_point,
 )
-from mantis.runner.ax_serializer import serialize_screen_prefix
+from mantis.runner.ax_serializer import CODE_TO_ROUTE, serialize_screen_prefix
 from mantis.runner.macos_os import (
     DryRunMacOSBackend,
     LiveMacOSBackend,
@@ -525,7 +525,9 @@ class MantisEverydayRunner:
         if not normalized:
             raise ValueError("Intent must be non-empty")
 
-        # Tier 0 fast-path: deterministic instant rules (<1 ms, zero model calls!)
+        # Tier 0 fast-path: ONLY truly atomic OS hotkeys / bare app launches (<1 ms, zero model calls).
+        # Semantic UI goals (like "search for ...", "turn off ...", "click ...") flow directly
+        # through the unified closed-loop AX router + visual fallback instead of regex hijacks.
         rule_plan = self.planner.plan(normalized, profile=self.profile)
         instant_tags = (
             "browser:",
@@ -533,9 +535,7 @@ class MantisEverydayRunner:
             "quick_action:",
             "private_form_fill",
             "slack_quick_switcher",
-            "system_settings_toggle",
             "open_app_only",
-            "contextual_search",
         )
         if self.router is None or rule_plan.notes.startswith(instant_tags):
             return self.execute_plan(
@@ -565,6 +565,18 @@ class MantisEverydayRunner:
         else:
             backend = self.os_backend
 
+        _NAV_ROLES = frozenset(
+            {
+                "AXRow",
+                "AXCell",
+                "AXTab",
+                "AXTabButton",
+                "AXDisclosureTriangle",
+                "AXOutlineRow",
+                "AXMenuButton",
+                "AXPopUpButton",
+            }
+        )
         is_compound = bool(
             __import__("re").search(r"\b(?:then|and\s+then|and)\b", normalized, flags=__import__("re").IGNORECASE)
         )
@@ -575,10 +587,22 @@ class MantisEverydayRunner:
                 flags=__import__("re").IGNORECASE,
             )
         )
+        is_search_intent = bool(
+            __import__("re").match(
+                r"^(?:search|find|look\s+up)\b",
+                normalized,
+                flags=__import__("re").IGNORECASE,
+            )
+        )
+        is_static_dry_run = (static_image is not None) or (
+            isinstance(backend, DryRunMacOSBackend) and backend.static_image is not None
+        )
 
         logs: list[StepExecutionLog] = []
         done_history: list[str] = []
         last_action_sig: tuple[str, str] | None = None
+        seen_screen_actions: set[tuple[str, str, str]] = set()
+        prev_screen_hash: str | None = None
         last_synthetic_pt: tuple[float, float] | None = None
         last_front_app: str | None = None
         trust_cache: dict[str, AppTrustPolicy] = {}
@@ -623,6 +647,12 @@ class MantisEverydayRunner:
                         break
 
             # 1. Observe live screen (AX elements + frontmost app)
+            # On follow-up steps (step_idx > 0), invalidate live AX cache first so we always observe the NEW UI!
+            if step_idx > 0 and not dry_run:
+                try:
+                    self.ax_invalidate_fn(False)
+                except Exception:
+                    pass
             elements, ax_app = self.ax_elements_fn()
             front_app = ax_app or backend.get_frontmost_app() or "macOS App"
             last_front_app = front_app
@@ -684,6 +714,11 @@ class MantisEverydayRunner:
             screen = serialize_screen_prefix(
                 front_app, elements, query=normalized, static_texts=live_static
             )
+            # If a navigation follow-up step saw zero change in the UI, stop cleanly (avoid pointless loops!)
+            if step_idx > 0 and not is_compound and prev_screen_hash is not None and screen.screen_hash == prev_screen_hash:
+                break
+            prev_screen_hash = screen.screen_hash
+
             r_dec = self.router.route(
                 normalized,
                 front_app,
@@ -693,21 +728,23 @@ class MantisEverydayRunner:
                 route_threshold=self.route_threshold,
             )
 
-            # 3. Dispatch route
-            # If the router only abstained on low confidence (e.g. click p=0.79 < 0.80),
-            # and its top choice was NOT genuinely `ask` ('q') or `decline` ('d'), fall
-            # straight into the click/AX/OCR/Mantis-v3 cascade instead of dead-ending!
-            fallthrough_low_conf_click = (
+            # 3. Unified Route Dispatch
+            # If the router only abstained on a near-threshold concrete action (e.g. type p=0.78
+            # or click p=0.79 < 0.80) and its top choice was NOT genuinely `ask` ('q') or
+            # `decline` ('d'), promote that concrete route so Decide / visual fallback can resolve it!
+            effective_route = r_dec.route
+            if (
                 r_dec.route == "ask"
                 and r_dec.abstained
                 and r_dec.raw_code not in ("q", "d")
-                and (
-                    r_dec.raw_code == "c"
-                    or (explicit_click_cmd and r_dec.probs.get("ask", 0.0) < 0.45)
-                )
-            )
+                and r_dec.probs.get("ask", 0.0) < 0.40
+                and r_dec.probs.get("decline", 0.0) < 0.40
+            ):
+                candidate_route = CODE_TO_ROUTE.get(r_dec.raw_code, "click")
+                if r_dec.confidence >= 0.65 or (explicit_click_cmd and candidate_route == "click") or explicit_click_cmd:
+                    effective_route = candidate_route if candidate_route in ("click", "type", "open", "press", "scroll") else "click"
 
-            if r_dec.route == "answer":
+            if effective_route == "answer":
                 ans_text, ans_ms = self.router.answer(
                     normalized, front_app, elements, screen=screen
                 )
@@ -726,7 +763,10 @@ class MantisEverydayRunner:
                 )
                 break
 
-            if r_dec.route == "ask" and not fallthrough_low_conf_click:
+            if effective_route == "ask":
+                # On a post-navigation follow-up step, no further unambiguous action means Step 0 finished the job
+                if step_idx > 0 and not is_compound:
+                    break
                 dur = round((time.perf_counter() - t_step0) * 1000.0, 2)
                 why = "low router confidence" if r_dec.abstained else "ambiguous target on screen"
                 logs.append(
@@ -744,7 +784,9 @@ class MantisEverydayRunner:
                 succeeded = False
                 break
 
-            if r_dec.route == "decline" and not explicit_click_cmd:
+            if effective_route == "decline" and not explicit_click_cmd:
+                if step_idx > 0 and not is_compound:
+                    break
                 dur = round((time.perf_counter() - t_step0) * 1000.0, 2)
                 logs.append(
                     StepExecutionLog(
@@ -761,15 +803,17 @@ class MantisEverydayRunner:
                 succeeded = False
                 break
 
-            if r_dec.route == "open":
+            step_settle_s = settle_s
+            if effective_route == "open":
                 app_arg, _ = self.router.extract_argument(
                     normalized, "open", front_app, elements, screen=screen
                 )
                 app_target = app_arg.strip() or front_app
                 sig = ("open", app_target.lower())
-                if sig == last_action_sig:
+                if sig == last_action_sig or (screen.screen_hash, sig[0], sig[1]) in seen_screen_actions:
                     break
                 last_action_sig = sig
+                seen_screen_actions.add((screen.screen_hash, sig[0], sig[1]))
                 step = ActionStep(kind="open_app", app=app_target)
                 step_log = self._run_one_step(
                     idx=step_idx,
@@ -786,11 +830,13 @@ class MantisEverydayRunner:
                 )
                 logs.append(step_log)
                 done_history.append(f"opened {app_target}")
-                if preview_only or not is_compound or step_log.status not in ("ok", "dry_run", "preview"):
+                only_open_cmd = normalized.lower() in (f"open {app_target.lower()}", f"launch {app_target.lower()}", f"switch to {app_target.lower()}")
+                if preview_only or only_open_cmd or step_log.status not in ("ok", "dry_run", "preview"):
                     succeeded = step_log.status in ("ok", "dry_run", "preview")
                     break
+                step_settle_s = max(settle_s, 0.45)
 
-            elif r_dec.route == "press":
+            elif effective_route == "press":
                 key_arg, _ = self.router.extract_argument(
                     normalized, "press", front_app, elements, screen=screen
                 )
@@ -840,7 +886,7 @@ class MantisEverydayRunner:
                     succeeded = step_log.status in ("ok", "dry_run", "preview")
                     break
 
-            elif r_dec.route == "scroll":
+            elif effective_route == "scroll":
                 dir_arg, _ = self.router.extract_argument(
                     normalized, "scroll", front_app, elements, screen=screen
                 )
@@ -865,7 +911,7 @@ class MantisEverydayRunner:
                     succeeded = step_log.status in ("ok", "dry_run", "preview")
                     break
 
-            elif r_dec.route == "type":
+            elif effective_route == "type":
                 d_dec = self.router.decide(
                     normalized,
                     front_app,
@@ -878,21 +924,58 @@ class MantisEverydayRunner:
                     normalized, "type", front_app, elements, screen=screen
                 )
                 sig = ("type", f"{d_dec.element_id}:{text_arg}")
-                if sig == last_action_sig:
+                if sig == last_action_sig or (screen.screen_hash, sig[0], sig[1]) in seen_screen_actions:
                     break
                 last_action_sig = sig
+                seen_screen_actions.add((screen.screen_hash, sig[0], sig[1]))
 
                 click_pt: tuple[float, float] | None = None
+                ground_src = f"router:decide:{d_dec.element_id}"
+                ground_conf = d_dec.confidence
+                target_label = d_dec.element.label if d_dec.element is not None else normalized
+
                 if d_dec.element is not None and d_dec.element.frame_pt is not None:
                     ex, ey, ew, eh = d_dec.element.frame_pt
-                    cx, cy = round(ex + ew * 0.5, 2), round(ey + eh * 0.5, 2)
-                    click_pt = (cx, cy)
+                    click_pt = (round(ex + ew * 0.5, 2), round(ey + eh * 0.5, 2))
+                else:
+                    # Structural input fallback (mirrors click fallback): fresh AX search box -> Mantis v3 visual pointer!
+                    if is_search_intent and self.use_ax_grounding:
+                        if not dry_run and not self._explicit_search_resolver:
+                            try:
+                                self.ax_invalidate_fn(False)
+                            except Exception:
+                                pass
+                        ax_s = self.contextual_search_resolver()
+                        if ax_s is not None:
+                            click_pt = (ax_s.x_pt, ax_s.y_pt)
+                            ground_src = f"ax:{ax_s.strategy}"
+                            ground_conf = ax_s.confidence
+                            target_label = ax_s.element.label or "Search"
+                    if click_pt is None and self.pointer is not None:
+                        vis_step = ActionStep(
+                            kind="fill_field",
+                            target="search bar" if is_search_intent else normalized,
+                            prefer_input=True,
+                        )
+                        grounded = self._ground_target(
+                            step=vis_step,
+                            backend=backend,
+                            window_only=window_only,
+                            is_static_dry_run=is_static_dry_run,
+                        )
+                        click_pt = (grounded.x_pt, grounded.y_pt)
+                        ground_src = grounded.grounding_source
+                        ground_conf = grounded.confidence or ground_conf
+                        target_label = vis_step.target or normalized
+
+                if click_pt is not None:
+                    cx, cy = click_pt
                     self._emit_action_visual(
                         cx,
                         cy,
-                        f"router:decide:{d_dec.element_id}",
+                        ground_src,
                         kind="type",
-                        target=d_dec.element.label or normalized,
+                        target=target_label,
                         text=text_arg,
                         preview_only=preview_only,
                     )
@@ -904,7 +987,7 @@ class MantisEverydayRunner:
                         backend.press_hotkey(["cmd", "a"])
                 if not preview_only:
                     backend.type_text(text_arg)
-                    if __import__("re").match(r"^(?:search|find|look\s+up)\b", normalized, flags=__import__("re").IGNORECASE):
+                    if is_search_intent:
                         backend.press_hotkey(["enter"])
                     if not dry_run:
                         try:
@@ -914,7 +997,7 @@ class MantisEverydayRunner:
                 dur = round((time.perf_counter() - t_step0) * 1000.0, 2)
                 detail_str = (
                     f"{'preview ' if preview_only else ''}type {self.profile.mask_text(text_arg)!r} "
-                    f"[router:decide:{d_dec.element_id}]"
+                    f"[{ground_src}]"
                 )
                 logs.append(
                     StepExecutionLog(
@@ -924,8 +1007,8 @@ class MantisEverydayRunner:
                         duration_ms=dur,
                         detail=detail_str,
                         click_xy_pt=click_pt,
-                        confidence=d_dec.confidence,
-                        grounding_source=f"router:decide:{d_dec.element_id}",
+                        confidence=ground_conf,
+                        grounding_source=ground_src,
                         timings_ms={**r_dec.timings_ms, "decide_ms": d_dec.timings_ms.get("total_ms", 0.0), "total_ms": dur},
                     )
                 )
@@ -985,9 +1068,10 @@ class MantisEverydayRunner:
                     ex, ey, ew, eh = d_dec.element.frame_pt
                     cx, cy = round(ex + ew * 0.5, 2), round(ey + eh * 0.5, 2)
                     sig = ("click", f"{d_dec.element_id}:{d_dec.element.label}")
-                    if sig == last_action_sig:
+                    if sig == last_action_sig or (screen.screen_hash, sig[0], sig[1]) in seen_screen_actions:
                         break
                     last_action_sig = sig
+                    seen_screen_actions.add((screen.screen_hash, sig[0], sig[1]))
 
                     # Destructive confirmation check on both user intent AND chosen AX label!
                     click_step = ActionStep(kind="click", target=d_dec.element.label or normalized)
@@ -1072,8 +1156,17 @@ class MantisEverydayRunner:
                         step_idx=step_idx, kind="click", status=step_status_ok, detail=detail_str, app_name=front_app
                     )
                     done_history.append(f"clicked {d_dec.element.label or normalized}")
-                    if preview_only or not is_compound:
+                    # Real closed-loop continuation: if Step k clicked a navigation/sidebar/tab row
+                    # on a non-trivial goal (e.g. "turn my Bluetooth off" clicked Bluetooth [row]),
+                    # let the new pane settle and re-observe for Step k+1 instead of exiting early!
+                    clicked_lbl_low = (d_dec.element.label or "").strip().lower()
+                    is_nav_step = (d_dec.element.role in _NAV_ROLES) and not (
+                        explicit_click_cmd and clicked_lbl_low and clicked_lbl_low in normalized.lower()
+                    )
+                    if preview_only or (not is_compound and not is_nav_step):
                         break
+                    if is_nav_step:
+                        step_settle_s = max(settle_s, 0.35)
                 else:
                     # AX Decide returned `none` -> seamless fallback to Closed-Menu -> Vision OCR -> Mantis v3 MLX!
                     fallback_step = ActionStep(kind="click", target=normalized)
@@ -1126,8 +1219,8 @@ class MantisEverydayRunner:
                         break
 
             # Wait briefly for UI to settle before next closed-loop observation
-            if not dry_run and settle_s > 0:
-                if self._sleep_interruptible(settle_s, active_abort):
+            if not dry_run and step_settle_s > 0:
+                if self._sleep_interruptible(step_settle_s, active_abort):
                     succeeded = False
                     break
 

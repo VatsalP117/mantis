@@ -84,11 +84,7 @@ class _RecordingBackend:
 class _FixedPointer:
     def predict(self, image: Image.Image, instruction: str, **kwargs) -> PointerClickResult:
         return PointerClickResult(
-            x_norm=0.5,
-            y_norm=0.5,
-            peak_x_norm=0.5,
-            peak_y_norm=0.5,
-            window_prob=0.95,
+            0.5, 0.5, 400.0, 300.0, (800, 600), "local", 0.9, 0.95, 0.1, 240, (12, 20),
             timings_ms={"total_ms": 18.0},
         )
 
@@ -724,5 +720,90 @@ def test_low_confidence_click_falls_through_instead_of_dead_ending() -> None:
     assert rep.steps[0].kind == "click"
     assert rep.steps[0].grounding_source == "ax:ordinal_link"
     assert any(ev[0] == "click" and ev[1] == 260.0 for ev in backend.events)
+
+
+def test_unified_closed_loop_nav_then_toggle_in_one_command() -> None:
+    """Single command 'Can you turn my Bluetooth off?' navigates sidebar row -> flips switch automatically."""
+    pane = {"name": "general"}
+    general_els = [
+        LiveAXElement("AXRow", "", "Wi-Fi", "", (755.0, 222.0, 215.0, 32.0)),
+        LiveAXElement("AXRow", "", "Bluetooth", "", (755.0, 254.0, 215.0, 32.0)),
+    ]
+    bt_els = [
+        LiveAXElement("AXRow", "", "Wi-Fi", "", (755.0, 222.0, 215.0, 32.0)),
+        LiveAXElement("AXRow", "", "Bluetooth", "", (755.0, 254.0, 215.0, 32.0)),
+        LiveAXElement("AXCheckBox", "AXSwitch", "Bluetooth", "", (1396.0, 94.0, 44.0, 20.0), value="on"),
+    ]
+
+    class _NavBackend(_RecordingBackend):
+        def click_at(self, x_pt: float, y_pt: float, *, button: str = "left", clicks: int = 1) -> None:
+            super().click_at(x_pt, y_pt, button=button, clicks=clicks)
+            if abs(y_pt - 270.0) < 20.0:
+                pane["name"] = "bluetooth"
+
+    class _TwoStepRouter(_StubRouter):
+        def route(self, intent, app_name, elements, **kwargs) -> RouterDecision:
+            return RouterDecision("click", "c", 0.98, False, {"click": 0.98}, True, {"suffix_ms": 10.0})
+
+        def decide(self, intent, app_name, elements, **kwargs) -> DecideDecision:
+            scr = kwargs["screen"]
+            # On Bluetooth pane pick the switch; on General pane pick the Bluetooth row
+            for el in scr.elements:
+                if el.role == "AXCheckBox" and el.label == "Bluetooth":
+                    return DecideDecision(el.element_id, el, 0.96, {el.element_id: 0.96}, True, {"suffix_ms": 10.0})
+            for el in scr.elements:
+                if el.role == "AXRow" and el.label == "Bluetooth":
+                    return DecideDecision(el.element_id, el, 0.99, {el.element_id: 0.99}, True, {"suffix_ms": 10.0})
+            return DecideDecision("none", None, 0.5, {"none": 0.5}, True, {"suffix_ms": 10.0})
+
+    backend = _NavBackend(app_name="System Settings", bundle_id="com.apple.systempreferences")
+    runner = MantisEverydayRunner(
+        pointer=_FixedPointer(),
+        router=_TwoStepRouter(),
+        ax_elements_fn=lambda: (bt_els if pane["name"] == "bluetooth" else general_els, "System Settings"),
+        os_backend=backend,
+        verify_clicks=False,
+    )
+    rep = runner.run_task("Can you turn my Bluetooth off?", dry_run=False)
+    assert rep.succeeded is True
+    assert rep.planner_backend == "semantic_closed_loop"
+    assert len(rep.steps) == 2
+    assert rep.steps[0].click_xy_pt == (862.5, 270.0)   # Step 0: Bluetooth sidebar row
+    assert rep.steps[1].click_xy_pt == (1418.0, 104.0)  # Step 1: Bluetooth toggle switch
+
+
+def test_unified_closed_loop_search_uses_router_and_visual_fallback_without_new_tab() -> None:
+    """'search for ...' flows through unified closed loop (not regex hijack) and falls back to visual pointer."""
+
+    class _NearThreshTypeRouter(_StubRouter):
+        def route(self, intent, app_name, elements, **kwargs) -> RouterDecision:
+            return RouterDecision(
+                "ask", "t", 0.78, True, {"type": 0.78, "ask": 0.10, "decline": 0.05}, True, {"suffix_ms": 11.0}
+            )
+
+        def decide(self, intent, app_name, elements, **kwargs) -> DecideDecision:
+            return DecideDecision("none", None, 0.60, {"none": 0.60}, True, {"suffix_ms": 10.0})
+
+        def extract_argument(self, intent, route, app_name, elements, **kwargs) -> tuple[str, float]:
+            return "mobiles", 9.0
+
+    backend = _RecordingBackend(app_name="Google Chrome", bundle_id="com.google.Chrome")
+    runner = MantisEverydayRunner(
+        pointer=_FixedPointer(),
+        router=_NearThreshTypeRouter(),
+        ax_elements_fn=lambda: ([], "Google Chrome"),
+        use_ax_grounding=False,
+        os_backend=backend,
+        verify_clicks=False,
+    )
+    rep = runner.run_task("Can you search for mobiles here in Amazon?", dry_run=False)
+    assert rep.succeeded is True
+    assert rep.planner_backend == "semantic_closed_loop"
+    assert rep.steps[0].kind == "type"
+    assert rep.steps[0].grounding_source == "mlx_visual"
+    assert ("hotkey", ("cmd", "t")) not in backend.events  # NEVER hijacks with a new Google tab!
+    assert ("type", "mobiles") in backend.events
+    assert ("hotkey", ("enter",)) in backend.events
+
 
 

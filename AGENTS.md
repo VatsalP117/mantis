@@ -8,7 +8,6 @@
 
 Build and train **Mantis**, a **speed-first macOS visual pointer model** (~0.5B–1.5B backbone + fast vision encoder + single-pass cross-attention pointer head) targeting **~150–300ms local click grounding on a 16GB M4 MacBook Air (MLX)**, trained with **Google Colab (~200 credits/month)**, wired into a 100% local everyday macOS runner.
 
-* **Priority:** This is a **low-time side project** (~1 hr/week when free/bored). Vatsal's main 6-month focus is his Backend / AI Systems track (`../llmgate` and `../interview-drills`).
 * **Mode:** **Agent-driven / vibe-coded execution with lightweight human oversight.** Do **NOT** run Socratic quizzes, skill-map leveling, or deep ML theory lessons. Keep friction near zero.
 * **Guardrail against scope creep:** Stay strictly inside `mantis` and [GOAL.md](GOAL.md). Do **not** propose spawning new companion repos, new sub-projects, or bloated specs.
 
