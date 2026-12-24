@@ -178,8 +178,7 @@ _POLITE_PREFIX_RE = re.compile(
 )
 
 _IMPERATIVE_ACTION_START_RE = re.compile(
-    r"^(?:open|launch|switch\s+to|click|tap|press|hit|select|toggle|"
-    r"turn\s+(?:(?:it|that|this)\s+)?(?:on|off)|"
+    r"^(?:open|launch|switch\s+to|click|tap|press|hit|select|toggle|turn|"
     r"enable|disable|close|type|enter|write|scroll|go\s+to|navigate\s+to|search\s+for|"
     r"google|find|show|hide|sort|export|double[\s-]?click|right[\s-]?click)\b",
     re.IGNORECASE,
