@@ -172,9 +172,12 @@ class SpeculativePrewarmCoordinator:
                 self.last_error = None
                 router = self._router_fn() if self._router_fn is not None else None
                 if router is not None and not self._is_stale(gen, is_busy_fn):
-                    els, app_name, _, _ = get_live_ax_cache().get_elements()
+                    ax_cache = get_live_ax_cache()
+                    els, app_name, _, _ = ax_cache.get_elements()
                     if app_name:
-                        router.prewarm_screen(app_name, els)
+                        router.prewarm_screen(
+                            app_name, els, static_texts=ax_cache.get_cached_static_texts()
+                        )
         except Exception as exc:
             self.last_error = f"{type(exc).__name__}: {exc}"
         finally:

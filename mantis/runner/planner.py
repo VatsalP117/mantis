@@ -167,7 +167,21 @@ def _is_known_app(raw: str) -> bool:
 
 
 _POLITE_PREFIX_RE = re.compile(
-    r"^(?:(?:hey\s+)?mantis[\s,]+|(?:um|uh|erm|hmm|okay|ok|so|well)[\s,]+|please\s+|can\s+you\s+|could\s+you\s+)+",
+    r"^(?:"
+    r"(?:hey|hi|yo)(?:\s+mantis)?[\s,]+|"
+    r"mantis[\s,]+|"
+    r"(?:um|uh|erm|hmm|okay|ok|so|well|then|just)[\s,]+|"
+    r"please\s+|"
+    r"(?:can|could|would|will)\s+you\s+"
+    r")+",
+    re.IGNORECASE,
+)
+
+_IMPERATIVE_ACTION_START_RE = re.compile(
+    r"^(?:open|launch|switch\s+to|click|tap|press|hit|select|toggle|"
+    r"turn\s+(?:(?:it|that|this)\s+)?(?:on|off)|"
+    r"enable|disable|close|type|enter|write|scroll|go\s+to|navigate\s+to|search\s+for|"
+    r"google|find|show|hide|sort|export|double[\s-]?click|right[\s-]?click)\b",
     re.IGNORECASE,
 )
 
@@ -226,7 +240,10 @@ def normalize_spoken_intent(intent: str) -> str:
                     raw = tail
 
     raw = re.sub(r"(?:,\s*|\s+)(?:please|thanks|thank\s+you)$", "", raw, flags=re.IGNORECASE).strip()
-    return raw.rstrip(".!;:")
+    raw = raw.rstrip(".!;:")
+    if raw.endswith("?") and _IMPERATIVE_ACTION_START_RE.match(raw):
+        raw = raw.rstrip("?").strip()
+    return raw
 
 # Instant (<20 ms) universal macOS & browser voice shortcuts
 _INSTANT_HOTKEY_PATTERNS: tuple[tuple[re.Pattern[str], tuple[str, ...], str], ...] = (
