@@ -65,6 +65,8 @@ class RouterTrainConfig:
     pilot_gate_step: int = 150
     pilot_min_gain_pp: float = 10.0
     save_merged_checkpoint: bool = True
+    save_every: int = 50
+    resume_from: Path | None = None
 
 
 LORA_TARGET_LEAF_NAMES: frozenset[str] = frozenset(
@@ -160,6 +162,7 @@ def save_lora_adapters(
     *,
     base_model_id: str = "Qwen/Qwen3.5-2B",
     route_codes: Sequence[str] = ROUTE_CODES,
+    trainer_state: dict[str, Any] | None = None,
 ) -> Path:
     """Save ONLY the compact (~22–45 MB fp16) LoRA adapter tensors + metadata for fast transfer."""
     save_dir.mkdir(parents=True, exist_ok=True)
@@ -175,7 +178,9 @@ def save_lora_adapters(
     if not tensors:
         raise ValueError("No LoRALinear modules found on model")
     out_file = save_dir / "lora_adapters.safetensors"
-    save_safetensors(tensors, str(out_file))
+    tmp_file = save_dir / "lora_adapters.tmp.safetensors"
+    save_safetensors(tensors, str(tmp_file))
+    tmp_file.replace(out_file)
     codes_list = list(route_codes)
     supports_done = "f" in codes_list
     meta = {
@@ -190,8 +195,46 @@ def save_lora_adapters(
         "num_tensors": len(tensors),
     }
     (save_dir / "lora_config.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    if trainer_state is not None:
+        (save_dir / "trainer_state.json").write_text(
+            json.dumps(trainer_state, indent=2) + "\n", encoding="utf-8"
+        )
     tokenizer.save_pretrained(save_dir)
     return out_file
+
+
+@torch.no_grad()
+def load_lora_adapters(
+    model: Qwen3_5ForCausalLM,
+    lora_dir_or_parent: str | Path,
+) -> tuple[int, dict[str, Any]]:
+    """Restore LoRA adapter weights (and optional `trainer_state.json`) onto a LoRA-wrapped model."""
+    from safetensors.torch import load_file as load_safetensors
+
+    root = Path(lora_dir_or_parent)
+    lora_dir = None
+    for cand in (root, root / "latest_lora", root / "best_lora"):
+        if (cand / "lora_adapters.safetensors").is_file():
+            lora_dir = cand
+            break
+    if lora_dir is None:
+        raise FileNotFoundError(f"No lora_adapters.safetensors found under {root}")
+
+    tensors = load_safetensors(str(lora_dir / "lora_adapters.safetensors"))
+    loaded = 0
+    for name, mod in model.named_modules():
+        if isinstance(mod, LoRALinear):
+            ka = f"{name}.lora_A"
+            kb = f"{name}.lora_B"
+            if ka not in tensors or kb not in tensors:
+                raise KeyError(f"Missing LoRA tensors {ka}/{kb} in {lora_dir}")
+            mod.lora_A.data.copy_(tensors[ka].to(device=mod.lora_A.device, dtype=mod.lora_A.dtype))
+            mod.lora_B.data.copy_(tensors[kb].to(device=mod.lora_B.device, dtype=mod.lora_B.dtype))
+            loaded += 1
+
+    state_path = lora_dir / "trainer_state.json"
+    state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.is_file() else {}
+    return loaded, state
 
 
 @torch.no_grad()
@@ -300,28 +343,90 @@ def load_qwen3_5_text_causal_lm(
     *,
     dtype: torch.dtype = torch.bfloat16,
 ) -> Qwen3_5ForCausalLM:
-    """Load `Qwen3_5ForCausalLM` cleanly from either a text-only checkpoint or `Qwen/Qwen3.5-0.8B` VLM."""
+    """Load text-only `Qwen3_5ForCausalLM` with minimal host RAM (~3.8 GB for 2B in fp16/bf16).
+
+    For multimodal `Qwen/Qwen3.5-*` VLM checkpoints, streams ONLY `model.language_model.*`
+    tensors directly from safetensors onto a `meta`-initialized `Qwen3_5ForCausalLM`
+    (skipping `model.visual.*` and `mtp.*` completely and avoiding a duplicate fp32 copy
+    that OOM-kills 12.7 GB Colab T4 VMs).
+    """
+    import gc
+
+    from safetensors import safe_open
+
     cfg = AutoConfig.from_pretrained(str(model_id_or_path))
     if getattr(cfg, "model_type", "") == "qwen3_5_text":
-        return Qwen3_5ForCausalLM.from_pretrained(str(model_id_or_path), torch_dtype=dtype)
+        return Qwen3_5ForCausalLM.from_pretrained(
+            str(model_id_or_path),
+            dtype=dtype,
+            low_cpu_mem_usage=True,
+        )
 
-    from transformers import Qwen3_5ForConditionalGeneration
-
-    vlm = Qwen3_5ForConditionalGeneration.from_pretrained(str(model_id_or_path), torch_dtype=dtype)
-    text_cfg = vlm.config.text_config
-    # Ensure tie_word_embeddings matches the base checkpoint
-    text_cfg.tie_word_embeddings = bool(getattr(vlm.config, "tie_word_embeddings", True))
-    causal_lm = Qwen3_5ForCausalLM(text_cfg).to(dtype=dtype)
-    missing, unexpected = causal_lm.model.load_state_dict(
-        vlm.model.language_model.state_dict(), strict=True
+    text_cfg = getattr(cfg, "text_config", None)
+    if text_cfg is None:
+        raise ValueError(f"Expected qwen3_5_text or VLM config with text_config, got {type(cfg)}")
+    text_cfg.tie_word_embeddings = bool(
+        getattr(cfg, "tie_word_embeddings", getattr(text_cfg, "tie_word_embeddings", True))
     )
-    if missing or unexpected:
-        raise RuntimeError(f"Unexpected mismatch copying language_model: {missing=} {unexpected=}")
-    if not text_cfg.tie_word_embeddings and hasattr(vlm, "lm_head"):
-        causal_lm.lm_head.load_state_dict(vlm.lm_head.state_dict(), strict=True)
+
+    src_path = Path(model_id_or_path)
+    if src_path.is_dir():
+        ckpt_dir = src_path
     else:
+        from huggingface_hub import snapshot_download
+
+        ckpt_dir = Path(
+            snapshot_download(
+                str(model_id_or_path),
+                allow_patterns=["*.safetensors", "*.json"],
+            )
+        )
+
+    shards = sorted(ckpt_dir.glob("*.safetensors"))
+    if not shards:
+        raise FileNotFoundError(f"No .safetensors shards found in {ckpt_dir}")
+
+    lang_sd: dict[str, torch.Tensor] = {}
+    lm_head_weight: torch.Tensor | None = None
+    for sf in shards:
+        with safe_open(str(sf), framework="pt", device="cpu") as f:
+            for k in f.keys():
+                if k.startswith("model.visual.") or k.startswith("visual.") or k.startswith("mtp."):
+                    continue
+                if k.startswith("model.language_model."):
+                    lang_sd[k[len("model.language_model.") :]] = f.get_tensor(k).to(dtype=dtype)
+                elif k.startswith("language_model."):
+                    lang_sd[k[len("language_model.") :]] = f.get_tensor(k).to(dtype=dtype)
+                elif k == "lm_head.weight" and not text_cfg.tie_word_embeddings:
+                    lm_head_weight = f.get_tensor(k).to(dtype=dtype)
+
+    if not lang_sd:
+        raise RuntimeError(f"No language_model weights found in safetensors under {ckpt_dir}")
+
+    with torch.device("meta"):
+        causal_lm = Qwen3_5ForCausalLM(text_cfg)
+
+    missing, unexpected = causal_lm.model.load_state_dict(lang_sd, strict=True, assign=True)
+    if missing or unexpected:
+        raise RuntimeError(f"Unexpected mismatch loading language_model: {missing=} {unexpected=}")
+
+    # Re-materialize non-persistent rotary buffers on CPU (meta-init leaves inv_freq on meta)
+    rotary_cls = type(causal_lm.model.rotary_emb)
+    causal_lm.model.rotary_emb = rotary_cls(config=text_cfg)
+
+    if not text_cfg.tie_word_embeddings and lm_head_weight is not None:
+        causal_lm.lm_head.load_state_dict({"weight": lm_head_weight}, strict=True, assign=True)
+    else:
+        causal_lm.lm_head.weight = causal_lm.model.embed_tokens.weight
         causal_lm.tie_weights()
-    del vlm
+
+    meta_params = [n for n, p in causal_lm.named_parameters() if p.is_meta]
+    meta_bufs = [n for n, b in causal_lm.named_buffers() if b.is_meta]
+    if meta_params or meta_bufs:
+        raise RuntimeError(f"Unmaterialized meta tensors remain: params={meta_params} bufs={meta_bufs}")
+
+    del lang_sd
+    gc.collect()
     return causal_lm
 
 
@@ -584,8 +689,14 @@ def train_router(
     micro_bs = cfg.batch_size
     grad_accum = cfg.grad_accum
     is_2b_or_larger = "2b" in str(cfg.model_id).lower() or "4b" in str(cfg.model_id).lower()
-    if device.type == "cuda" and (vram_gb < 18.0 or (is_2b_or_larger and vram_gb < 28.0)) and micro_bs > 4:
-        micro_bs = 4
+    target_micro = micro_bs
+    if device.type == "cuda":
+        if is_2b_or_larger and vram_gb < 18.0 and micro_bs > 2:
+            target_micro = 2
+        elif (vram_gb < 18.0 or (is_2b_or_larger and vram_gb < 28.0)) and micro_bs > 4:
+            target_micro = 4
+    if target_micro < micro_bs:
+        micro_bs = target_micro
         grad_accum = max(1, (eff_bs + micro_bs - 1) // micro_bs)
         print(
             f"[trainer] Auto-scaled microbatch for {vram_gb:.1f} GB GPU ({cfg.model_id}): "
@@ -625,6 +736,23 @@ def train_router(
             flush=True,
         )
 
+    start_step = 0
+    best_score = -1.0
+    best_step = 0
+    resumed_baseline_score: float | None = None
+    if cfg.use_lora and cfg.resume_from is not None:
+        n_loaded, r_state = load_lora_adapters(model, cfg.resume_from)
+        start_step = int(r_state.get("step", 0))
+        best_score = float(r_state.get("best_score", -1.0))
+        best_step = int(r_state.get("best_step", start_step))
+        if "baseline_score" in r_state:
+            resumed_baseline_score = float(r_state["baseline_score"])
+        print(
+            f"[trainer] Resumed {n_loaded} LoRA projections from {cfg.resume_from} "
+            f"(start_step={start_step}, best_step={best_step}, best_score={best_score:.2f})",
+            flush=True,
+        )
+
     model.to(device)
     if device.type == "cuda":
         if hasattr(model, "gradient_checkpointing_enable"):
@@ -638,20 +766,30 @@ def train_router(
     eval_rows = load_jsonl_rows(cfg.eval_jsonl) if Path(cfg.eval_jsonl).is_file() else []
     train_ds = RouterJsonlDataset(train_rows, tokenizer, max_seq_len=cfg.max_seq_len)
 
-    # Zero-shot baseline eval at step 0!
-    step0_eval = (
-        evaluate_router_model(
+    eval_bs = 4 if (device.type == "cuda" and is_2b_or_larger and vram_gb < 18.0) else 8
+
+    # Zero-shot baseline eval at step 0 (skipped when resuming past step 0)
+    if start_step == 0 and eval_rows:
+        step0_eval = evaluate_router_model(
             model,
             tokenizer,
             eval_rows,
             device=device,
             max_seq_len=cfg.max_seq_len,
+            batch_size=eval_bs,
             max_rows=cfg.max_eval_rows,
         )
-        if eval_rows
-        else {"composite_score": 0.0}
-    )
-    print(f"[step 0 baseline] {json.dumps(step0_eval)}", flush=True)
+        print(f"[step 0 baseline] {json.dumps(step0_eval)}", flush=True)
+    else:
+        step0_eval = {"composite_score": resumed_baseline_score or 0.0, "resumed": start_step > 0}
+        if start_step > 0:
+            print(
+                f"[trainer] Skipping step-0 baseline eval on resume from step {start_step} "
+                f"(baseline_score={step0_eval['composite_score']:.2f})",
+                flush=True,
+            )
+
+    baseline_score = float(step0_eval.get("composite_score", 0.0))
 
     optimizer = torch.optim.AdamW(
         [p for p in model.parameters() if p.requires_grad],
@@ -659,16 +797,15 @@ def train_router(
         weight_decay=cfg.weight_decay,
     )
 
-    best_score = -1.0
-    best_step = 0
-    history: list[dict[str, Any]] = [{"step": 0, "eval": step0_eval}]
+    history: list[dict[str, Any]] = [{"step": start_step, "eval": step0_eval}]
     metrics_path = out_dir / "metrics.jsonl"
 
     def _append_metric(rec: dict[str, Any]) -> None:
         with metrics_path.open("a", encoding="utf-8") as mf:
             mf.write(json.dumps(rec) + "\n")
 
-    _append_metric({"step": 0, "eval": step0_eval})
+    if start_step == 0:
+        _append_metric({"step": 0, "eval": step0_eval})
 
     scaler = torch.amp.GradScaler("cuda", enabled=use_scaler) if device.type == "cuda" else None
 
@@ -677,7 +814,7 @@ def train_router(
         for r in train_rows
     ]
     batch_sampler = LengthBucketBatchSampler(
-        approx_lens, batch_size=micro_bs, mega_factor=32, seed=cfg.seed
+        approx_lens, batch_size=micro_bs, mega_factor=32, seed=cfg.seed + start_step
     )
     loader = DataLoader(
         train_ds,
@@ -692,7 +829,7 @@ def train_router(
     running_loss = 0.0
     loss_count = 0
 
-    for step in range(1, cfg.max_steps + 1):
+    for step in range(start_step + 1, cfg.max_steps + 1):
         cur_lr = _cosine_lr(
             step - 1,
             total_steps=cfg.max_steps,
@@ -751,7 +888,7 @@ def train_router(
         running_loss += step_loss
         loss_count += 1
 
-        if step % 25 == 0 or step == 1 or step == cfg.max_steps:
+        if step % 25 == 0 or step == start_step + 1 or step == cfg.max_steps:
             avg_loss = round(running_loss / max(1, loss_count), 4)
             elapsed = round(time.perf_counter() - t_start, 1)
             print(
@@ -762,6 +899,22 @@ def train_router(
             running_loss = 0.0
             loss_count = 0
 
+        if cfg.use_lora and cfg.save_every > 0 and (step % cfg.save_every == 0 or step == cfg.max_steps):
+            save_lora_adapters(
+                model,
+                tokenizer,
+                out_dir / "latest_lora",
+                base_model_id=cfg.model_id,
+                trainer_state={
+                    "step": step,
+                    "max_steps": cfg.max_steps,
+                    "best_step": best_step,
+                    "best_score": best_score,
+                    "baseline_score": baseline_score,
+                },
+            )
+            print(f"[ckpt] Saved latest_lora at step {step}/{cfg.max_steps}", flush=True)
+
         if eval_rows and (step % cfg.eval_every == 0 or step == cfg.max_steps):
             ev = evaluate_router_model(
                 model,
@@ -769,6 +922,7 @@ def train_router(
                 eval_rows,
                 device=device,
                 max_seq_len=cfg.max_seq_len,
+                batch_size=eval_bs,
                 max_rows=cfg.max_eval_rows,
             )
             print(f"[step {step} eval] {json.dumps(ev)}", flush=True)
@@ -780,7 +934,17 @@ def train_router(
                 best_step = step
                 if cfg.use_lora:
                     save_lora_adapters(
-                        model, tokenizer, out_dir / "best_lora", base_model_id=cfg.model_id
+                        model,
+                        tokenizer,
+                        out_dir / "best_lora",
+                        base_model_id=cfg.model_id,
+                        trainer_state={
+                            "step": step,
+                            "max_steps": cfg.max_steps,
+                            "best_step": best_step,
+                            "best_score": best_score,
+                            "baseline_score": baseline_score,
+                        },
                     )
                 if cfg.save_merged_checkpoint or not cfg.use_lora:
                     save_merged_router_checkpoint(model, tokenizer, best_dir)
@@ -788,11 +952,11 @@ def train_router(
                 cfg.pilot_gate_step > 0
                 and step == cfg.pilot_gate_step
                 and cfg.max_steps > cfg.pilot_gate_step
-                and (ev["composite_score"] - step0_eval.get("composite_score", 0.0)) < cfg.pilot_min_gain_pp
+                and (ev["composite_score"] - baseline_score) < cfg.pilot_min_gain_pp
             ):
                 print(
                     f"[pilot gate ABORT] step={step} score={ev['composite_score']:.2f} "
-                    f"vs baseline={step0_eval.get('composite_score', 0.0):.2f} "
+                    f"vs baseline={baseline_score:.2f} "
                     f"(< +{cfg.pilot_min_gain_pp} pp gain); stopping early to protect CUs.",
                     flush=True,
                 )
@@ -800,11 +964,26 @@ def train_router(
             model.train()
 
     best_lora_dir = out_dir / "best_lora"
-    has_saved_best = best_lora_dir.is_dir() if (cfg.use_lora and not cfg.save_merged_checkpoint) else best_dir.is_dir()
+    latest_lora_dir = out_dir / "latest_lora"
+    has_saved_best = (
+        best_lora_dir.is_dir()
+        if (cfg.use_lora and not cfg.save_merged_checkpoint)
+        else best_dir.is_dir()
+    )
     if not has_saved_best:
         if cfg.use_lora:
             save_lora_adapters(
-                model, tokenizer, best_lora_dir, base_model_id=cfg.model_id
+                model,
+                tokenizer,
+                best_lora_dir,
+                base_model_id=cfg.model_id,
+                trainer_state={
+                    "step": cfg.max_steps,
+                    "max_steps": cfg.max_steps,
+                    "best_step": cfg.max_steps,
+                    "best_score": best_score,
+                    "baseline_score": baseline_score,
+                },
             )
         if cfg.save_merged_checkpoint or not cfg.use_lora:
             save_merged_router_checkpoint(model, tokenizer, best_dir)
@@ -814,11 +993,13 @@ def train_router(
         "config": {k: str(v) if isinstance(v, Path) else v for k, v in asdict(cfg).items()},
         "device": str(device),
         "elapsed_s": round(time.perf_counter() - t_start, 1),
+        "resumed_from_step": start_step,
         "baseline_eval": step0_eval,
         "best_step": best_step,
         "best_composite_score": best_score,
         "best_dir": str(best_dir) if best_dir.is_dir() else str(best_lora_dir),
         "best_lora_dir": str(best_lora_dir) if best_lora_dir.is_dir() else None,
+        "latest_lora_dir": str(latest_lora_dir) if latest_lora_dir.is_dir() else None,
         "history": history,
     }
     (out_dir / "train_summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")

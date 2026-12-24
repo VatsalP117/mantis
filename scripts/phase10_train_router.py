@@ -48,6 +48,8 @@ def main() -> None:
     parser.add_argument("--lora-alpha", type=float, default=32.0)
     parser.add_argument("--no-lora", action="store_true")
     parser.add_argument("--no-save-merged", action="store_true")
+    parser.add_argument("--save-every", type=int, default=50)
+    parser.add_argument("--resume-from", type=Path, default=None)
     parser.add_argument("--max-seq-len", type=int, default=1024)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--max-screen2ax", type=int, default=1200)
@@ -101,6 +103,8 @@ def main() -> None:
             seed=args.seed,
             pilot_gate_step=args.eval_every,
             save_merged_checkpoint=not args.no_save_merged,
+            save_every=args.save_every,
+            resume_from=args.resume_from,
         )
         summary = train_router(cfg)
         print(

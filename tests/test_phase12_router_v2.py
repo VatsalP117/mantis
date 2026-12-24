@@ -675,8 +675,180 @@ def test_colab_l4_notebook_json_and_code_cells_are_valid() -> None:
         "build_router_v2_corpus",
         "leak_check",
         "PILOT_GATE_STEP",
+        "SAVE_EVERY",
+        "resume_from",
         "train_router",
         "best_lora.tar.gz",
         "phase12_finalize_router_v2.py",
     ):
         assert required_snippet in joined, f"Colab notebook missing required snippet: {required_snippet!r}"
+
+
+# ---------------------------------------------------------------------------
+# 7. Low-RAM Meta-Device VLM Streaming Loader, Checkpoint/Resume & Colab CLI
+# ---------------------------------------------------------------------------
+
+
+def test_meta_device_vlm_streaming_loader_exact_parity(tmp_path: Path) -> None:
+    import torch
+    from safetensors.torch import save_file
+    from transformers import Qwen3_5Config, Qwen3_5ForCausalLM
+
+    from mantis.train.router_trainer import (
+        build_tiny_router_text_config,
+        load_qwen3_5_text_causal_lm,
+    )
+
+    text_cfg = build_tiny_router_text_config(vocab_size=2048, hidden_size=128, num_hidden_layers=4)
+    ref = Qwen3_5ForCausalLM(text_cfg).eval()
+
+    vlm_dir = tmp_path / "tiny_vlm"
+    vlm_cfg = Qwen3_5Config(text_config=text_cfg.to_dict(), tie_word_embeddings=True)
+    vlm_cfg.save_pretrained(vlm_dir)
+    vlm_sd = {f"model.language_model.{k}": v.clone() for k, v in ref.model.state_dict().items()}
+    vlm_sd["model.visual.patch_embed.weight"] = torch.randn(8, 8)
+    vlm_sd["mtp.fc.weight"] = torch.randn(8, 8)
+    save_file(vlm_sd, str(vlm_dir / "model.safetensors"))
+
+    loaded = load_qwen3_5_text_causal_lm(vlm_dir, dtype=torch.float32).eval()
+    assert not any(p.is_meta for p in loaded.parameters())
+    assert not any(b.is_meta for b in loaded.buffers())
+
+    ids = torch.tensor([[1, 42, 7, 19, 100]])
+    with torch.no_grad():
+        diff = float((ref(input_ids=ids).logits - loaded(input_ids=ids).logits).abs().max().item())
+    assert diff == 0.0, f"Expected exact 0.0 logit parity from VLM streaming load, got {diff}"
+
+
+def test_lora_periodic_save_every_and_resume_from(tmp_path: Path) -> None:
+    import torch
+    from transformers import Qwen3_5ForCausalLM
+
+    from mantis.train.router_trainer import (
+        RouterTrainConfig,
+        build_tiny_router_text_config,
+        train_router,
+    )
+
+    class _MiniTok:
+        pad_token_id = 0
+        eos_token_id = 1
+        pad_token = "<pad>"
+        eos_token = "<eos>"
+
+        def convert_tokens_to_ids(self, tok: str) -> int:
+            return 1 if tok == "<|im_end|>" else 2
+
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            return [max(2, (ord(ch) % 200) + 2) for ch in text[:32]] or [2]
+
+        def save_pretrained(self, save_dir: str | Path) -> None:
+            Path(save_dir).mkdir(parents=True, exist_ok=True)
+            (Path(save_dir) / "tokenizer_config.json").write_text("{}\n", encoding="utf-8")
+
+    train_jsonl = tmp_path / "train.jsonl"
+    rows = [
+        {"task": "router", "prefix": f"App: Finder\nA button Open {i}\n", "suffix": "User: Open\nRoute: ", "target": "c"}
+        for i in range(8)
+    ]
+    train_jsonl.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    cfg_model = build_tiny_router_text_config(vocab_size=256, hidden_size=64, num_hidden_layers=2)
+    out_dir = tmp_path / "run_ckpt"
+    tok = _MiniTok()
+
+    # Phase A: train steps 1..2 with save_every=2 -> writes latest_lora + trainer_state.json
+    torch.manual_seed(7)
+    m1 = Qwen3_5ForCausalLM(cfg_model)
+    s1 = train_router(
+        RouterTrainConfig(
+            model_id="tiny-test",
+            train_jsonl=train_jsonl,
+            eval_jsonl=tmp_path / "no_eval.jsonl",
+            output_dir=out_dir,
+            max_seq_len=64,
+            max_steps=2,
+            eval_every=10,
+            save_every=2,
+            batch_size=2,
+            grad_accum=1,
+            lr=1e-3,
+            lora_rank=4,
+            lora_alpha=8.0,
+            bf16=False,
+            save_merged_checkpoint=False,
+        ),
+        model=m1,
+        tokenizer=tok,
+    )
+    assert s1["resumed_from_step"] == 0
+    latest_dir = out_dir / "latest_lora"
+    assert (latest_dir / "lora_adapters.safetensors").is_file()
+    state1 = json.loads((latest_dir / "trainer_state.json").read_text(encoding="utf-8"))
+    assert state1["step"] == 2
+
+    # Phase B: resume fresh base model from out_dir (auto-finds latest_lora) through step 4
+    torch.manual_seed(7)
+    m2 = Qwen3_5ForCausalLM(cfg_model)
+    s2 = train_router(
+        RouterTrainConfig(
+            model_id="tiny-test",
+            train_jsonl=train_jsonl,
+            eval_jsonl=tmp_path / "no_eval.jsonl",
+            output_dir=out_dir,
+            max_seq_len=64,
+            max_steps=4,
+            eval_every=10,
+            save_every=2,
+            resume_from=out_dir,
+            batch_size=2,
+            grad_accum=1,
+            lr=1e-3,
+            lora_rank=4,
+            lora_alpha=8.0,
+            bf16=False,
+            save_merged_checkpoint=False,
+        ),
+        model=m2,
+        tokenizer=tok,
+    )
+    assert s2["resumed_from_step"] == 2
+    state2 = json.loads((latest_dir / "trainer_state.json").read_text(encoding="utf-8"))
+    assert state2["step"] == 4
+
+
+def test_phase12_colab_cli_runner_remote_scripts_ast() -> None:
+    from scripts.phase12_colab_train import (
+        _remote_autonomous_runner_script,
+        _remote_gpu_eval_script,
+    )
+
+    runner_path = Path("scripts/phase12_colab_train.py")
+    assert runner_path.is_file()
+    ast.parse(runner_path.read_text(encoding="utf-8"), filename=str(runner_path))
+
+    eval_src = _remote_gpu_eval_script(
+        model_id="Qwen/Qwen3.5-2B",
+        lora_dir="/tmp/lora",
+        eval_jsonl="/tmp/eval.jsonl",
+        out_json="/tmp/out.json",
+    )
+    ast.parse(eval_src, filename="remote_gpu_eval.py")
+
+    auto_src = _remote_autonomous_runner_script(
+        remote_work="/content/mantis",
+        remote_data_abs="/content/mantis/data/phase12_router",
+        remote_out="/content/mantis/outputs/test",
+        remote_log="/content/mantis/logs/test.log",
+        train_cmd=["python3", "-u", "scripts/phase10_train_router.py", "--save-every", "50"],
+        eval_script_remote="/content/mantis/outputs/test/run_gpu_eval.py",
+        done_json_remote="/content/mantis/outputs/test/REMOTE_DONE.json",
+        grace_minutes=90,
+        hf_repo_id="vatsal4011/mantis-router-v2-qwen3.5-2b-lora",
+        hf_token_file="/content/.mantis_hf_token",
+    )
+    ast.parse(auto_src, filename="remote_autonomous.py")
+    assert "latest_lora.tar.gz" in auto_src
+    assert "best_lora.tar.gz" in auto_src
+    assert "runtime.unassign()" in auto_src
+
