@@ -27,6 +27,7 @@ from mantis.runner.voice import DEFAULT_STT_MODEL
 
 DEFAULT_V3_BUNDLE_DIR = Path("artifacts/phase8/mantis-v3-qwen3.5-0.8b-6bit")
 FALLBACK_V3_BUNDLE_DIR = Path("artifacts/phase8/mantis-v3-qwen3.5-0.8b-4bit")
+DEFAULT_ROUTER_V2_BUNDLE_DIR = Path("artifacts/phase12/mantis-router-v2-qwen3.5-2b-4bit")
 DEFAULT_ROUTER_BUNDLE_DIR = Path("artifacts/phase10/mantis-router-qwen3.5-0.8b-4bit")
 DEFAULT_V2_BUNDLE_DIR = Path("artifacts/phase6b/mantis-v2-qwen3.5-0.8b-6bit")
 FALLBACK_V2_BUNDLE_DIR = Path("artifacts/phase6b/mantis-v2-qwen3.5-0.8b-4bit")
@@ -92,9 +93,13 @@ def _resolve_default_bundle() -> Path:
     return DEFAULT_V3_BUNDLE_DIR
 
 
-def _resolve_default_router_bundle() -> Path | None:
-    if (DEFAULT_ROUTER_BUNDLE_DIR / "mantis_router_manifest.json").is_file():
-        return DEFAULT_ROUTER_BUNDLE_DIR
+def _resolve_default_router_bundle(base_dir: Path | None = None) -> Path | None:
+    """Auto-discover Router v2 (2B 4-bit) first, falling back cleanly to Phase 10 (0.8B 4-bit)."""
+    candidates = (DEFAULT_ROUTER_V2_BUNDLE_DIR, DEFAULT_ROUTER_BUNDLE_DIR)
+    for rel in candidates:
+        cand = (base_dir / rel) if base_dir is not None else rel
+        if (cand / "mantis_router_manifest.json").is_file():
+            return cand
     return None
 
 

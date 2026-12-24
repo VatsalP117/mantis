@@ -39,7 +39,7 @@ from mantis.runner.ax_serializer import (
 
 @dataclass
 class RouterTrainConfig:
-    """Hyperparameters and paths for Phase 10 Semantic AX Router fine-tuning."""
+    """Hyperparameters and paths for Phase 10 / 12 Semantic AX Router fine-tuning (`0.8B` / `2B`)."""
 
     model_id: str = "Qwen/Qwen3.5-0.8B"
     train_jsonl: Path = Path("data/phase10_router/train.jsonl")
@@ -64,6 +64,7 @@ class RouterTrainConfig:
     max_eval_rows: int = 0  # 0 = evaluate all rows
     pilot_gate_step: int = 150
     pilot_min_gain_pp: float = 10.0
+    save_merged_checkpoint: bool = True
 
 
 LORA_TARGET_LEAF_NAMES: frozenset[str] = frozenset(
@@ -157,9 +158,10 @@ def save_lora_adapters(
     tokenizer: Any,
     save_dir: Path,
     *,
-    base_model_id: str = "Qwen/Qwen3.5-0.8B",
+    base_model_id: str = "Qwen/Qwen3.5-2B",
+    route_codes: Sequence[str] = ROUTE_CODES,
 ) -> Path:
-    """Save ONLY the compact (~22 MB fp16) LoRA adapter tensors + metadata for fast transfer."""
+    """Save ONLY the compact (~22–45 MB fp16) LoRA adapter tensors + metadata for fast transfer."""
     save_dir.mkdir(parents=True, exist_ok=True)
     tensors: dict[str, torch.Tensor] = {}
     rank = 16
@@ -174,8 +176,13 @@ def save_lora_adapters(
         raise ValueError("No LoRALinear modules found on model")
     out_file = save_dir / "lora_adapters.safetensors"
     save_safetensors(tensors, str(out_file))
+    codes_list = list(route_codes)
+    supports_done = "f" in codes_list
     meta = {
-        "format": "mantis_router_lora_v1",
+        "format": "mantis_router_lora_v2" if supports_done else "mantis_router_lora_v1",
+        "schema_version": "v2" if supports_done else "v1",
+        "supports_done": supports_done,
+        "route_codes": codes_list,
         "base_model_id": base_model_id,
         "rank": rank,
         "alpha": alpha,
@@ -507,6 +514,8 @@ def evaluate_router_model(
         else 0.0
     )
     verify_acc = round(100.0 * verify_hits / max(1, verify_total), 2) if verify_total else 0.0
+    done_hits, done_total = route_per_class.get("done", [0, 0])
+    done_acc = round(100.0 * done_hits / max(1, done_total), 2) if done_total else 0.0
     parts = [v for v, n in ((router_acc, router_total), (decide_acc, decide_total), (verify_acc, verify_total)) if n > 0]
     composite = round(sum(parts) / max(1, len(parts)), 2)
 
@@ -518,6 +527,8 @@ def evaluate_router_model(
             k: {"acc": round(100.0 * h / max(1, t), 1), "hits": h, "n": t}
             for k, (h, t) in sorted(route_per_class.items())
         },
+        "done_acc": done_acc,
+        "done_n": done_total,
         "decide_acc": decide_acc,
         "decide_n": decide_total,
         "decide_none_acc": none_acc,
@@ -541,7 +552,7 @@ def train_router(
     model: Qwen3_5ForCausalLM | None = None,
     tokenizer: Any | None = None,
 ) -> dict[str, Any]:
-    """Run Phase 10 causal SFT with periodic held-out 1-token eval & best checkpoint saving."""
+    """Run causal SFT with periodic held-out 1-token eval & best checkpoint saving."""
     random.seed(cfg.seed)
     torch.manual_seed(cfg.seed)
 
@@ -568,15 +579,16 @@ def train_router(
         use_scaler = False
         vram_gb = 0.0
 
-    # Auto-fit microbatch for 15 GB T4 GPUs while keeping exact effective batch size
+    # Auto-fit microbatch for T4 (<18 GB) or L4 (<28 GB on 2B+) while preserving effective batch size
     eff_bs = cfg.batch_size * cfg.grad_accum
     micro_bs = cfg.batch_size
     grad_accum = cfg.grad_accum
-    if device.type == "cuda" and vram_gb < 18.0 and micro_bs > 4:
+    is_2b_or_larger = "2b" in str(cfg.model_id).lower() or "4b" in str(cfg.model_id).lower()
+    if device.type == "cuda" and (vram_gb < 18.0 or (is_2b_or_larger and vram_gb < 28.0)) and micro_bs > 4:
         micro_bs = 4
         grad_accum = max(1, (eff_bs + micro_bs - 1) // micro_bs)
         print(
-            f"[trainer] Auto-scaled microbatch for {vram_gb:.1f} GB GPU: "
+            f"[trainer] Auto-scaled microbatch for {vram_gb:.1f} GB GPU ({cfg.model_id}): "
             f"batch_size={micro_bs}, grad_accum={grad_accum} (eff_bs={micro_bs * grad_accum}), "
             f"amp_dtype={amp_dtype}",
             flush=True,
@@ -594,7 +606,7 @@ def train_router(
 
     if model is None:
         if cfg.use_lora:
-            # LoRA freezes base weights in compact bf16 (Ampere+) or fp16 (T4) -> ~1.5 GB base VRAM!
+            # LoRA freezes base weights in compact bf16 (Ampere/Ada+) or fp16 (T4)
             load_dtype = amp_dtype if device.type == "cuda" else torch.float32
         else:
             load_dtype = torch.bfloat16 if (device.type == "cuda" and bf16_ok) else torch.float32
@@ -770,7 +782,8 @@ def train_router(
                     save_lora_adapters(
                         model, tokenizer, out_dir / "best_lora", base_model_id=cfg.model_id
                     )
-                save_merged_router_checkpoint(model, tokenizer, best_dir)
+                if cfg.save_merged_checkpoint or not cfg.use_lora:
+                    save_merged_router_checkpoint(model, tokenizer, best_dir)
             if (
                 cfg.pilot_gate_step > 0
                 and step == cfg.pilot_gate_step
@@ -786,12 +799,15 @@ def train_router(
                 break
             model.train()
 
-    if not best_dir.is_dir():
+    best_lora_dir = out_dir / "best_lora"
+    has_saved_best = best_lora_dir.is_dir() if (cfg.use_lora and not cfg.save_merged_checkpoint) else best_dir.is_dir()
+    if not has_saved_best:
         if cfg.use_lora:
             save_lora_adapters(
-                model, tokenizer, out_dir / "best_lora", base_model_id=cfg.model_id
+                model, tokenizer, best_lora_dir, base_model_id=cfg.model_id
             )
-        save_merged_router_checkpoint(model, tokenizer, best_dir)
+        if cfg.save_merged_checkpoint or not cfg.use_lora:
+            save_merged_router_checkpoint(model, tokenizer, best_dir)
         best_step = cfg.max_steps
 
     summary = {
@@ -801,7 +817,8 @@ def train_router(
         "baseline_eval": step0_eval,
         "best_step": best_step,
         "best_composite_score": best_score,
-        "best_dir": str(best_dir),
+        "best_dir": str(best_dir) if best_dir.is_dir() else str(best_lora_dir),
+        "best_lora_dir": str(best_lora_dir) if best_lora_dir.is_dir() else None,
         "history": history,
     }
     (out_dir / "train_summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")

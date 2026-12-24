@@ -414,6 +414,109 @@ def extract_ocr_text_boxes(
         return [], round((time.perf_counter() - t0) * 1000.0, 2)
 
 
+def format_ocr_boxes_for_qa(
+    boxes: Sequence[OCRTextBox],
+    *,
+    max_lines: int = 36,
+    max_chars: int = 1400,
+    min_confidence: float = 0.25,
+) -> list[str]:
+    """Group Vision OCR boxes into clean top-to-bottom visible text lines for Screen Q&A.
+
+    Merges adjacent boxes sitting on the same visual horizontal row so prices, labels,
+    error banners, and table cells remain readable in `Visible text:` while staying well
+    inside the router's context window.
+    """
+    valid: list[OCRTextBox] = []
+    for box in boxes:
+        if box.confidence < min_confidence:
+            continue
+        cleaned = re.sub(r"\s+", " ", (box.text or "").strip())
+        if not cleaned:
+            continue
+        valid.append(OCRTextBox(text=cleaned, confidence=box.confidence, bbox_norm=box.bbox_norm))
+    if not valid:
+        return []
+
+    # Sort top-to-bottom by vertical center, then left-to-right
+    valid.sort(key=lambda b: (b.center_norm[1], b.bbox_norm[0]))
+
+    rows: list[list[OCRTextBox]] = []
+    for box in valid:
+        cy = box.center_norm[1]
+        placed = False
+        if rows:
+            prev_row = rows[-1]
+            row_cy = sum(b.center_norm[1] for b in prev_row) / len(prev_row)
+            row_h = max(0.012, min(b.height_norm for b in prev_row))
+            tol = max(0.012, min(0.028, 0.60 * min(row_h, max(0.012, box.height_norm))))
+            if abs(cy - row_cy) <= tol:
+                prev_row.append(box)
+                placed = True
+        if not placed:
+            rows.append([box])
+
+    lines: list[str] = []
+    seen_norm: set[str] = set()
+    total_chars = 0
+
+    for row in rows:
+        row.sort(key=lambda b: b.bbox_norm[0])
+        parts: list[str] = [row[0].text]
+        prev = row[0]
+        for cur in row[1:]:
+            gap = cur.bbox_norm[0] - prev.bbox_norm[2]
+            sep = " · " if gap > 0.08 else " "
+            parts.append(sep + cur.text)
+            prev = cur
+        line = re.sub(r"\s+", " ", "".join(parts)).strip()
+        if not line:
+            continue
+        norm_key = line.lower()
+        if norm_key in seen_norm:
+            continue
+        seen_norm.add(norm_key)
+
+        if len(line) > 120:
+            line = line[:117].rstrip() + "..."
+        if total_chars + len(line) > max_chars and lines:
+            break
+        lines.append(line)
+        total_chars += len(line) + 3
+        if len(lines) >= max_lines:
+            break
+
+    return lines
+
+
+def extract_ocr_visible_text(
+    image: Image.Image,
+    *,
+    accurate: bool = False,
+    max_width: int = 1440,
+    min_confidence: float = 0.25,
+    max_lines: int = 36,
+    max_chars: int = 1400,
+    cache: OCRFrameCache | None = _DEFAULT_OCR_CACHE,
+) -> tuple[list[str], float]:
+    """Run native Apple Vision OCR (~8 ms) and return clean visible text lines for Screen Q&A."""
+    t0 = time.perf_counter()
+    boxes, _ = extract_ocr_text_boxes(
+        image,
+        accurate=accurate,
+        max_width=max_width,
+        min_confidence=min_confidence,
+        cache=cache,
+    )
+    lines = format_ocr_boxes_for_qa(
+        boxes,
+        max_lines=max_lines,
+        max_chars=max_chars,
+        min_confidence=min_confidence,
+    )
+    return lines, round((time.perf_counter() - t0) * 1000.0, 2)
+
+
 def resolve_ocr_target(
     image: Image.Image,
     target: str,

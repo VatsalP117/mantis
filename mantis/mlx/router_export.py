@@ -12,6 +12,7 @@ Produces a compact, self-contained `~0.45 GB` MLX bundle (zero vision tower!) lo
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import json
 import shutil
@@ -22,6 +23,13 @@ from typing import Any, Optional
 import mlx.core as mx
 import mlx.nn as nn
 from mlx.utils import tree_flatten
+
+from mantis.runner.ax_serializer import (
+    ROUTE_CODES_V1,
+    ROUTE_CODES_V2,
+    ROUTER_SCHEMA_V1,
+    ROUTER_SCHEMA_V2,
+)
 
 TOKENIZER_SIDECAR_FILES = (
     "tokenizer.json",
@@ -36,7 +44,7 @@ TOKENIZER_SIDECAR_FILES = (
 
 @dataclass
 class MantisRouterMLXExportConfig:
-    """Configuration for exporting a Phase 10 `Qwen3_5ForCausalLM` checkpoint to MLX."""
+    """Configuration for exporting a Phase 10 / 12 `Qwen3_5ForCausalLM` checkpoint to MLX."""
 
     checkpoint_dir: Path
     output_dir: Path
@@ -47,6 +55,7 @@ class MantisRouterMLXExportConfig:
     q_mode: str = "affine"
     dtype: str = "bfloat16"
     local_files_only: bool = False
+    supports_done: bool = True
 
 
 @dataclass(frozen=True)
@@ -63,6 +72,8 @@ class RouterExportSummary:
     total_disk_mb: float
     weights_active_gb: float
     manifest_path: str
+    schema_version: str = ROUTER_SCHEMA_V2
+    supports_done: bool = True
 
 
 def _sha256_file(path: Path) -> str:
@@ -99,7 +110,12 @@ def _copy_tokenizer_sidecars(src_dir: Path, dst_dir: Path) -> list[str]:
     return copied
 
 
-def _load_safetensors_dir(ckpt_dir: Path) -> dict[str, mx.array]:
+def _load_safetensors_dir(
+    ckpt_dir: Path,
+    *,
+    exclude_substrings: tuple[str, ...] = ("visual.", "mtp."),
+) -> dict[str, mx.array]:
+    """Load safetensors shards, immediately dropping vision-tower/MTP weights to save RAM."""
     index_file = ckpt_dir / "model.safetensors.index.json"
     shard_paths: list[Path] = []
     if index_file.is_file():
@@ -113,7 +129,11 @@ def _load_safetensors_dir(ckpt_dir: Path) -> dict[str, mx.array]:
         raise FileNotFoundError(f"No .safetensors files found in {ckpt_dir}")
     weights: dict[str, mx.array] = {}
     for sp in shard_paths:
-        weights.update(mx.load(str(sp)))
+        shard = mx.load(str(sp))
+        for k, v in shard.items():
+            if exclude_substrings and any(ex in k for ex in exclude_substrings):
+                continue
+            weights[k] = v
     return weights
 
 
@@ -122,7 +142,7 @@ def sanitize_qwen3_5_text_weights_for_mlx(
     *,
     tie_word_embeddings: bool = True,
 ) -> dict[str, mx.array]:
-    """Convert Hugging Face `Qwen3_5ForCausalLM` tensors into `mlx_vlm` `LanguageModel` layout."""
+    """Convert Hugging Face `Qwen3_5ForCausalLM` or VLM tensors into `mlx_vlm` `LanguageModel` layout."""
     from mlx_vlm.models.qwen3_5 import qwen3_5 as q35_mod
 
     weights = {k: v for k, v in raw_weights.items() if "mtp." not in k and "visual." not in k}
@@ -131,7 +151,7 @@ def sanitize_qwen3_5_text_weights_for_mlx(
 
     sanitized: dict[str, mx.array] = {}
     for k, v in weights.items():
-        # Strip optional `language_model.` prefix if weights came from a VLM checkpoint
+        # Strip optional `language_model.` prefix if weights came from a VLM checkpoint (0.8B / 2B)
         if k.startswith("model.language_model."):
             k = "model." + k[len("model.language_model.") :]
         elif k.startswith("language_model."):
@@ -150,6 +170,8 @@ def build_mlx_text_config_dict(raw_cfg: dict[str, Any]) -> dict[str, Any]:
     tc = dict(raw_cfg.get("text_config", raw_cfg))
     tc.setdefault("model_type", "qwen3_5_text")
     tc.setdefault("tie_word_embeddings", bool(raw_cfg.get("tie_word_embeddings", True)))
+    tc.setdefault("rms_norm_eps", 1e-6)
+    tc.setdefault("max_position_embeddings", 262144)
     rp = dict(tc.get("rope_parameters") or {})
     rp.setdefault("rope_theta", float(tc.get("rope_theta", 10000000.0)))
     rp.setdefault("partial_rotary_factor", float(tc.get("partial_rotary_factor", 0.25)))
@@ -163,7 +185,7 @@ def apply_lora_adapters_to_raw_weights(
     raw_weights: dict[str, mx.array],
     lora_dir: Path,
 ) -> dict[str, mx.array]:
-    """Merge a compact `lora_adapters.safetensors` (~22 MB) directly onto base HF weights in float32."""
+    """Merge a compact `lora_adapters.safetensors` (~22–45 MB) directly onto base HF weights in float32."""
     lora_cfg = json.loads((lora_dir / "lora_config.json").read_text(encoding="utf-8"))
     scaling = float(lora_cfg.get("scaling", float(lora_cfg["alpha"]) / float(lora_cfg["rank"])))
     adapters = mx.load(str(lora_dir / "lora_adapters.safetensors"))
@@ -197,6 +219,21 @@ def apply_lora_adapters_to_raw_weights(
     return merged
 
 
+def _build_router_manifest_fields(
+    *,
+    supports_done: bool,
+    route_codes: list[str] | None = None,
+) -> dict[str, Any]:
+    codes = list(route_codes) if route_codes else list(ROUTE_CODES_V2 if supports_done else ROUTE_CODES_V1)
+    has_done = "f" in codes
+    return {
+        "format": "mantis_router_mlx_v2" if has_done else "mantis_router_mlx_v1",
+        "schema_version": ROUTER_SCHEMA_V2 if has_done else ROUTER_SCHEMA_V1,
+        "supports_done": has_done,
+        "route_codes": codes,
+    }
+
+
 def export_lora_router_to_mlx(
     lora_dir: str | Path,
     output_dir: str | Path,
@@ -208,15 +245,27 @@ def export_lora_router_to_mlx(
     q_mode: str = "affine",
     dtype: str = "bfloat16",
     local_files_only: bool = False,
+    supports_done: bool | None = None,
 ) -> RouterExportSummary:
-    """Merge a ~22 MB `best_lora/` adapter onto base `Qwen/Qwen3.5-0.8B` directly into 4-bit MLX."""
+    """Merge a compact `best_lora/` adapter onto base `Qwen/Qwen3.5-0.8B` or `2B` directly into 4-bit MLX."""
     from mlx_vlm.models.qwen3_5 import config as q35_cfg
     from mlx_vlm.models.qwen3_5 import language as q35_lang
 
     l_dir = Path(lora_dir)
     out_dir = Path(output_dir)
     lora_cfg = json.loads((l_dir / "lora_config.json").read_text(encoding="utf-8"))
-    base_src = str(base_model_source or lora_cfg.get("base_model_id", "Qwen/Qwen3.5-0.8B"))
+    base_src = str(base_model_source or lora_cfg.get("base_model_id", "Qwen/Qwen3.5-2B"))
+
+    if supports_done is None:
+        if "supports_done" in lora_cfg:
+            resolved_done = bool(lora_cfg["supports_done"])
+        elif "route_codes" in lora_cfg:
+            resolved_done = "f" in lora_cfg["route_codes"]
+        else:
+            resolved_done = lora_cfg.get("format") != "mantis_router_lora_v1"
+    else:
+        resolved_done = bool(supports_done)
+    lora_route_codes = list(lora_cfg["route_codes"]) if "route_codes" in lora_cfg else None
 
     base_path = Path(base_src)
     if not base_path.is_dir():
@@ -231,7 +280,9 @@ def export_lora_router_to_mlx(
 
     raw_weights = _load_safetensors_dir(base_path)
     merged_weights = apply_lora_adapters_to_raw_weights(raw_weights, l_dir)
+    del raw_weights
     sanitized = sanitize_qwen3_5_text_weights_for_mlx(merged_weights, tie_word_embeddings=tie)
+    del merged_weights
 
     mlx_tcfg = q35_cfg.TextConfig.from_dict(text_cfg_dict)
     mlx_lm = q35_lang.LanguageModel(mlx_tcfg)
@@ -241,8 +292,11 @@ def export_lora_router_to_mlx(
         k: (v.astype(target_dtype) if mx.issubdtype(v.dtype, mx.floating) else v)
         for k, v in sanitized.items()
     }
+    del sanitized
     mlx_lm.load_weights(list(casted.items()), strict=True)
+    del casted
     mx.eval(mlx_lm.parameters())
+    gc.collect()
 
     quant_meta: dict[str, Any] | None = None
     if quantize:
@@ -284,9 +338,16 @@ def export_lora_router_to_mlx(
 
     disk_bytes = sum(p.stat().st_size for p in out_dir.iterdir() if p.is_file())
     total_disk_mb = round(disk_bytes / (1024 * 1024), 2)
+    schema_fields = _build_router_manifest_fields(
+        supports_done=resolved_done,
+        route_codes=lora_route_codes,
+    )
     manifest = {
-        "format": "mantis_router_mlx_v1",
+        **schema_fields,
         "backbone_model_type": "qwen3_5_text",
+        "base_model_id": base_src,
+        "hidden_size": int(text_cfg_dict.get("hidden_size", 0)),
+        "num_hidden_layers": int(text_cfg_dict.get("num_hidden_layers", 0)),
         "quantized": bool(quantize),
         "quantization": quant_meta,
         "dtype": dtype,
@@ -311,11 +372,13 @@ def export_lora_router_to_mlx(
         total_disk_mb=total_disk_mb,
         weights_active_gb=weights_active_gb,
         manifest_path=str(manifest_path),
+        schema_version=schema_fields["schema_version"],
+        supports_done=schema_fields["supports_done"],
     )
 
 
 def export_router_to_mlx(cfg: MantisRouterMLXExportConfig) -> RouterExportSummary:
-    """Export a trained Phase 10 `Qwen3_5ForCausalLM` checkpoint into a 4-bit MLX bundle."""
+    """Export a trained Phase 10 / 12 `Qwen3_5ForCausalLM` checkpoint into a 4-bit MLX bundle."""
     from mlx_vlm.models.qwen3_5 import config as q35_cfg
     from mlx_vlm.models.qwen3_5 import language as q35_lang
 
@@ -334,14 +397,18 @@ def export_router_to_mlx(cfg: MantisRouterMLXExportConfig) -> RouterExportSummar
 
     raw_weights = _load_safetensors_dir(ckpt_dir)
     sanitized = sanitize_qwen3_5_text_weights_for_mlx(raw_weights, tie_word_embeddings=tie)
+    del raw_weights
 
     target_dtype = getattr(mx, cfg.dtype)
     casted = {
         k: (v.astype(target_dtype) if mx.issubdtype(v.dtype, mx.floating) else v)
         for k, v in sanitized.items()
     }
+    del sanitized
     mlx_lm.load_weights(list(casted.items()), strict=True)
+    del casted
     mx.eval(mlx_lm.parameters())
+    gc.collect()
 
     quant_meta: dict[str, Any] | None = None
     if cfg.quantize:
@@ -392,9 +459,12 @@ def export_router_to_mlx(cfg: MantisRouterMLXExportConfig) -> RouterExportSummar
     disk_bytes = sum(p.stat().st_size for p in out_dir.iterdir() if p.is_file())
     total_disk_mb = round(disk_bytes / (1024 * 1024), 2)
 
+    schema_fields = _build_router_manifest_fields(supports_done=cfg.supports_done)
     manifest = {
-        "format": "mantis_router_mlx_v1",
+        **schema_fields,
         "backbone_model_type": "qwen3_5_text",
+        "hidden_size": int(text_cfg_dict.get("hidden_size", 0)),
+        "num_hidden_layers": int(text_cfg_dict.get("num_hidden_layers", 0)),
         "quantized": bool(cfg.quantize),
         "quantization": quant_meta,
         "dtype": cfg.dtype,
@@ -418,4 +488,6 @@ def export_router_to_mlx(cfg: MantisRouterMLXExportConfig) -> RouterExportSummar
         total_disk_mb=total_disk_mb,
         weights_active_gb=weights_active_gb,
         manifest_path=str(manifest_path),
+        schema_version=schema_fields["schema_version"],
+        supports_done=schema_fields["supports_done"],
     )
