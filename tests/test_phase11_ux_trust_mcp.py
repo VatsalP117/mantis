@@ -621,3 +621,22 @@ def test_cli_mcp_flag_and_subcommand_parsing() -> None:
     assert args_app.command == "app"
     assert args_app.stt_backend == "parakeet_onnx"
     assert args_app.dry_run is True
+
+
+def test_contextual_search_recognizes_ask_google_on_secondary_display() -> None:
+    from mantis.runner.ax_grounding import find_contextual_search_field
+
+    el = LiveAXElement(
+        role="AXTextArea",
+        subrole="",
+        label="Ask Google",
+        extra_text="",
+        frame_pt=(-1281.0, 307.0, 504.0, 56.0),
+        in_web_area=True,
+    )
+    match = find_contextual_search_field([el])
+    assert match is not None
+    assert match.strategy == "contextual_web_search"
+    assert match.x_pt == -1029.0
+    assert match.y_pt == 335.0
+

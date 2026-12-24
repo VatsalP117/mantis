@@ -1609,7 +1609,7 @@ class MantisEverydayRunner:
                 # Fallback: no search field on current page/app -> open new browser search tab
                 backend.press_hotkey(["cmd", "t"])
                 if not dry_run:
-                    if self._sleep_interruptible(0.12, active_abort):
+                    if self._sleep_interruptible(0.22, active_abort):
                         return StepExecutionLog(
                             index=idx,
                             kind=step.kind,

@@ -255,12 +255,29 @@ class LiveMacOSBackend:
         except Exception:
             return None
 
+    def _select_target_display_id(self) -> int:
+        """Pick the display containing the frontmost window (falls back to main display)."""
+        import Quartz  # type: ignore[import-not-found]
+
+        main_display = int(Quartz.CGMainDisplayID())
+        try:
+            win = self._get_frontmost_window_region()
+            if win is not None and hasattr(Quartz, "CGGetDisplaysWithPoint"):
+                cx = win.origin_x_pt + win.width_pt * 0.5
+                cy = win.origin_y_pt + win.height_pt * 0.5
+                err, displays, count = Quartz.CGGetDisplaysWithPoint((cx, cy), 4, None, None)
+                if err == 0 and count and displays:
+                    return int(displays[0])
+        except Exception:
+            pass
+        return main_display
+
     def _capture_full_display_in_memory(self) -> tuple[Image.Image, ScreenRegion] | None:
         import Quartz  # type: ignore[import-not-found]
 
-        main_display = Quartz.CGMainDisplayID()
-        bounds = Quartz.CGDisplayBounds(main_display)
-        cg_img = Quartz.CGDisplayCreateImage(main_display)
+        target_display = self._select_target_display_id()
+        bounds = Quartz.CGDisplayBounds(target_display)
+        cg_img = Quartz.CGDisplayCreateImage(target_display)
         rgb = _cgimage_to_pil_rgb(cg_img)
         if rgb is None:
             return None
@@ -440,11 +457,15 @@ class LiveMacOSBackend:
             up_t = Quartz.kCGEventLeftMouseUp
             btn = Quartz.kCGMouseButtonLeft
 
-        move = Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventMouseMoved, point, btn)
+        src = Quartz.CGEventSourceCreate(Quartz.kCGEventSourceStatePrivate)
+        move = Quartz.CGEventCreateMouseEvent(src, Quartz.kCGEventMouseMoved, point, btn)
+        Quartz.CGEventSetFlags(move, 0)
         Quartz.CGEventPost(Quartz.kCGHIDEventTap, move)
         for click_idx in range(1, max(1, clicks) + 1):
-            ev_down = Quartz.CGEventCreateMouseEvent(None, down_t, point, btn)
-            ev_up = Quartz.CGEventCreateMouseEvent(None, up_t, point, btn)
+            ev_down = Quartz.CGEventCreateMouseEvent(src, down_t, point, btn)
+            ev_up = Quartz.CGEventCreateMouseEvent(src, up_t, point, btn)
+            Quartz.CGEventSetFlags(ev_down, 0)
+            Quartz.CGEventSetFlags(ev_up, 0)
             Quartz.CGEventSetIntegerValueField(ev_down, Quartz.kCGMouseEventClickState, click_idx)
             Quartz.CGEventSetIntegerValueField(ev_up, Quartz.kCGMouseEventClickState, click_idx)
             Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev_down)
@@ -471,11 +492,13 @@ class LiveMacOSBackend:
             raise ValueError(f"Unsupported macOS hotkey key: {norm}")
 
         keycode = MACOS_KEYCODES[key_name]
-        down = Quartz.CGEventCreateKeyboardEvent(None, keycode, True)
-        up = Quartz.CGEventCreateKeyboardEvent(None, keycode, False)
-        if flags:
-            Quartz.CGEventSetFlags(down, flags)
-            Quartz.CGEventSetFlags(up, flags)
+        # Use a private event source + explicit CGEventSetFlags (even 0) so stale physical
+        # Right Option / Cmd modifier flags never bleed into synthetic keystrokes.
+        src = Quartz.CGEventSourceCreate(Quartz.kCGEventSourceStatePrivate)
+        down = Quartz.CGEventCreateKeyboardEvent(src, keycode, True)
+        up = Quartz.CGEventCreateKeyboardEvent(src, keycode, False)
+        Quartz.CGEventSetFlags(down, flags)
+        Quartz.CGEventSetFlags(up, flags)
         Quartz.CGEventPost(Quartz.kCGHIDEventTap, down)
         Quartz.CGEventPost(Quartz.kCGHIDEventTap, up)
 
@@ -485,15 +508,18 @@ class LiveMacOSBackend:
         if not text:
             return
         # Paste via pbcopy + Cmd+V for instant, layout-independent multi-char typing if long,
-        # or Unicode CGEvent keystrokes for short strings.
+        # or clean zero-flag Unicode CGEvent keystrokes for short strings.
         if len(text) > 24 or "\n" in text:
             subprocess.run(["pbcopy"], input=text.encode("utf-8"), check=True)
             self.press_hotkey(["cmd", "v"])
             return
 
+        src = Quartz.CGEventSourceCreate(Quartz.kCGEventSourceStatePrivate)
         for ch in text:
-            down = Quartz.CGEventCreateKeyboardEvent(None, 0, True)
-            up = Quartz.CGEventCreateKeyboardEvent(None, 0, False)
+            down = Quartz.CGEventCreateKeyboardEvent(src, 0, True)
+            up = Quartz.CGEventCreateKeyboardEvent(src, 0, False)
+            Quartz.CGEventSetFlags(down, 0)
+            Quartz.CGEventSetFlags(up, 0)
             Quartz.CGEventKeyboardSetUnicodeString(down, len(ch), ch)
             Quartz.CGEventKeyboardSetUnicodeString(up, len(ch), ch)
             Quartz.CGEventPost(Quartz.kCGHIDEventTap, down)
