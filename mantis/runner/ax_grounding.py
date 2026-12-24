@@ -341,16 +341,15 @@ def find_contextual_search_field(elements: Sequence[LiveAXElement]) -> AXMatchRe
         return any(k in low_lbl for k in ("address", "url", "omnibox", "location"))
 
     # 1. Highest priority: explicit search box inside a web page (`AXWebArea`)
+    web_search_keywords = ("search", "find", "filter", "ask google", "ask anything", "query")
     web_search = [
         e
         for e in inputs
         if e.in_web_area
         and (
             e.role == "AXSearchField"
-            or "search" in e.label.lower()
-            or "search" in e.extra_text.lower()
-            or "find" in e.label.lower()
-            or "filter" in e.label.lower()
+            or any(kw in e.label.lower() for kw in web_search_keywords)
+            or any(kw in e.extra_text.lower() for kw in ("search", "find", "filter"))
         )
     ]
     if web_search:
