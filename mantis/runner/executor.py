@@ -260,6 +260,7 @@ class MantisEverydayRunner:
         self.router: SemanticRouterBackend | None = router
         self.route_threshold = float(route_threshold)
         self.decide_threshold = float(decide_threshold)
+        self._explicit_ax_elements_fn = ax_elements_fn is not None
         self.ax_elements_fn: AXElementsSnapshotFn = ax_elements_fn or (
             lambda: get_live_ax_cache().get_elements()[:2]
         )
@@ -568,7 +569,11 @@ class MantisEverydayRunner:
             __import__("re").search(r"\b(?:then|and\s+then|and)\b", normalized, flags=__import__("re").IGNORECASE)
         )
         explicit_click_cmd = bool(
-            __import__("re").match(r"^(?:click|tap|press|hit|select)\b", normalized, flags=__import__("re").IGNORECASE)
+            __import__("re").match(
+                r"^(?:click|tap|press|hit|select)\b",
+                normalized,
+                flags=__import__("re").IGNORECASE,
+            )
         )
 
         logs: list[StepExecutionLog] = []
@@ -671,7 +676,14 @@ class MantisEverydayRunner:
             step_status_ok = "preview" if preview_only else status_ok
 
             # 2. Single-pass 1-token semantic Route decision (reusing screen prefix cache!)
-            screen = serialize_screen_prefix(front_app, elements, query=normalized)
+            live_static = (
+                ()
+                if self._explicit_ax_elements_fn
+                else tuple(get_live_ax_cache().get_cached_static_texts())
+            )
+            screen = serialize_screen_prefix(
+                front_app, elements, query=normalized, static_texts=live_static
+            )
             r_dec = self.router.route(
                 normalized,
                 front_app,
@@ -682,6 +694,19 @@ class MantisEverydayRunner:
             )
 
             # 3. Dispatch route
+            # If the router only abstained on low confidence (e.g. click p=0.79 < 0.80),
+            # and its top choice was NOT genuinely `ask` ('q') or `decline` ('d'), fall
+            # straight into the click/AX/OCR/Mantis-v3 cascade instead of dead-ending!
+            fallthrough_low_conf_click = (
+                r_dec.route == "ask"
+                and r_dec.abstained
+                and r_dec.raw_code not in ("q", "d")
+                and (
+                    r_dec.raw_code == "c"
+                    or (explicit_click_cmd and r_dec.probs.get("ask", 0.0) < 0.45)
+                )
+            )
+
             if r_dec.route == "answer":
                 ans_text, ans_ms = self.router.answer(
                     normalized, front_app, elements, screen=screen
@@ -701,7 +726,7 @@ class MantisEverydayRunner:
                 )
                 break
 
-            if r_dec.route == "ask":
+            if r_dec.route == "ask" and not fallthrough_low_conf_click:
                 dur = round((time.perf_counter() - t_step0) * 1000.0, 2)
                 why = "low router confidence" if r_dec.abstained else "ambiguous target on screen"
                 logs.append(
@@ -912,7 +937,9 @@ class MantisEverydayRunner:
                     break
 
             else:
-                # Route == "click" (or explicit click override on AX-missing icon/canvas element!)
+                # Route == "click" (or explicit click / low-confidence fallthrough into hybrid cascade!)
+                # On low-confidence router fallthrough, let deterministic AX ordinal/label + Vision OCR + Mantis v3
+                # handle it directly if the router's Decide isn't confident.
                 d_dec = self.router.decide(
                     normalized,
                     front_app,
@@ -922,6 +949,39 @@ class MantisEverydayRunner:
                     decide_threshold=self.decide_threshold,
                 )
                 if d_dec.element is not None and d_dec.element.frame_pt is not None:
+                    # State-aware toggle guard: don't toggle a switch that is ALREADY in the desired state!
+                    m_state = __import__("re").match(
+                        r"^(?:turn|switch)\s+(on|off)\b|^(enable|disable)\b",
+                        normalized,
+                        flags=__import__("re").IGNORECASE,
+                    )
+                    if m_state and d_dec.element.value in ("on", "off"):
+                        raw_want = (m_state.group(1) or m_state.group(2) or "").lower()
+                        desired = "on" if raw_want in ("on", "enable") else "off"
+                        if d_dec.element.value == desired:
+                            dur = round((time.perf_counter() - t_step0) * 1000.0, 2)
+                            lbl = d_dec.element.label or normalized
+                            logs.append(
+                                StepExecutionLog(
+                                    index=step_idx,
+                                    kind="answer",
+                                    status=status_ok,
+                                    duration_ms=dur,
+                                    detail=f"{lbl} is already {desired}.",
+                                    confidence=d_dec.confidence,
+                                    grounding_source=f"router:state_noop:{d_dec.element_id}",
+                                    timings_ms={
+                                        **r_dec.timings_ms,
+                                        "decide_ms": d_dec.timings_ms.get("total_ms", 0.0),
+                                        "total_ms": dur,
+                                    },
+                                )
+                            )
+                            done_history.append(f"{lbl} already {desired}")
+                            if not is_compound:
+                                break
+                            continue
+
                     ex, ey, ew, eh = d_dec.element.frame_pt
                     cx, cy = round(ex + ew * 0.5, 2), round(ey + eh * 0.5, 2)
                     sig = ("click", f"{d_dec.element_id}:{d_dec.element.label}")

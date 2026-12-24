@@ -640,3 +640,89 @@ def test_contextual_search_recognizes_ask_google_on_secondary_display() -> None:
     assert match.x_pt == -1029.0
     assert match.y_pt == 335.0
 
+
+def test_systemic_ax_enrichment_dedup_toggle_hint_and_spoken_normalization() -> None:
+    from mantis.runner.ax_grounding import enrich_and_deduplicate_live_elements, match_ax_element
+    from mantis.runner.ax_serializer import serialize_screen_prefix
+    from mantis.runner.planner import normalize_spoken_intent
+
+    # 1. Spoken conversational wrapper cleanup (preserves '?' on real questions, strips on imperatives)
+    assert normalize_spoken_intent("Hey, is Bluetooth turned on?") == "is Bluetooth turned on?"
+    assert normalize_spoken_intent("Can you turn on Bluetooth?") == "turn on Bluetooth"
+    assert normalize_spoken_intent("Can you then turn it off?") == "turn it off"
+
+    # 2. SwiftUI sibling label linking + AXRow/AXCell dedup + toggle role_hint
+    raw_els = [
+        LiveAXElement("AXCheckBox", "", "", "", (1396.0, 94.0, 44.0, 20.0), value="on"),
+        LiveAXElement("AXRow", "", "Bluetooth", "", (760.0, 250.0, 200.0, 32.0)),
+        LiveAXElement("AXCell", "", "Bluetooth", "", (760.0, 250.0, 200.0, 32.0)),
+        # Repeated Chrome toolbar duplicates should collapse
+        LiveAXElement("AXButton", "", "New tab", "", (10.0, 10.0, 30.0, 30.0)),
+        LiveAXElement("AXButton", "", "New tab", "", (40.0, 10.0, 30.0, 30.0)),
+        LiveAXElement("AXButton", "", "New tab", "", (70.0, 10.0, 30.0, 30.0)),
+    ]
+    static = [("Bluetooth", (1038.0, 95.0, 59.0, 16.0))]
+    enriched = enrich_and_deduplicate_live_elements(raw_els, static)
+    switches = [e for e in enriched if e.role == "AXCheckBox"]
+    assert len(switches) == 1
+    assert switches[0].label == "Bluetooth"
+    assert switches[0].value == "on"
+    # AXRow + identical-box AXCell collapsed to 1, and 3x non-web "New tab" collapsed to 1
+    assert sum(1 for e in enriched if e.label == "Bluetooth") == 2  # switch + 1 sidebar row
+    assert sum(1 for e in enriched if e.label == "New tab") == 1
+
+    # Serializer picks up LiveAXElement.value automatically (`[checkbox:on] Bluetooth` or `[switch:on]`)
+    scr = serialize_screen_prefix("System Settings", enriched, query="is Bluetooth turned on?")
+    assert "[checkbox:on] Bluetooth" in scr.prefix_text
+
+    # "Turn off Bluetooth" picks the toggle switch (not the sidebar row!)
+    m_toggle = match_ax_element(enriched, "Turn off Bluetooth")
+    assert m_toggle is not None
+    assert m_toggle.element.role == "AXCheckBox"
+
+
+def test_low_confidence_click_falls_through_instead_of_dead_ending() -> None:
+    """When router abstains at p=0.79 on an explicit click (raw_code='c'), fall through to AX/visual!"""
+
+    class _LowConfClickRouter(_StubRouter):
+        def route(self, intent, app_name, elements, **kwargs) -> RouterDecision:
+            return RouterDecision(
+                route="ask",
+                raw_code="c",
+                confidence=0.78,
+                abstained=True,
+                probs={"click": 0.78, "ask": 0.12, "decline": 0.05},
+                prefix_cache_hit=True,
+                timings_ms={"suffix_ms": 12.0, "total_ms": 12.0},
+            )
+
+        def decide(self, intent, app_name, elements, **kwargs) -> DecideDecision:
+            return DecideDecision(
+                element_id="none",
+                element=None,
+                confidence=0.55,
+                probs={"none": 0.55},
+                prefix_cache_hit=True,
+                timings_ms={"suffix_ms": 10.0, "total_ms": 10.0},
+            )
+
+    backend = _RecordingBackend(app_name="Google Chrome")
+    first_link = LiveAXElement(
+        "AXLink", "", "Mechanical Keyboards - Flipkart", "", (100.0, 420.0, 320.0, 24.0),
+        in_web_area=True, is_heading_link=True,
+    )
+    runner = MantisEverydayRunner(
+        pointer=_FixedPointer(),
+        router=_LowConfClickRouter(),
+        ax_elements_fn=lambda: ([first_link], "Google Chrome"),
+        ax_resolver=lambda t, pi: AXMatchResult(first_link, 260.0, 432.0, 0.96, "ordinal_link"),
+        os_backend=backend,
+        verify_clicks=False,
+    )
+    rep = runner.run_task("Click on the first keyboard link.", dry_run=False)
+    assert rep.succeeded is True
+    assert rep.steps[0].kind == "click"
+    assert rep.steps[0].grounding_source == "ax:ordinal_link"
+    assert any(ev[0] == "click" and ev[1] == 260.0 for ev in backend.events)
+
+

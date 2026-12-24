@@ -166,6 +166,8 @@ def _clean_val_for_role(role: str, value: str) -> str:
 def short_role_name(role: str, subrole: str = "") -> str:
     if subrole == "AXTabButton":
         return "tab"
+    if subrole == "AXSwitch":
+        return "switch"
     if role in _ROLE_SHORT_MAP:
         return _ROLE_SHORT_MAP[role]
     cleaned = (role or "element").replace("AX", "").lower()
@@ -342,21 +344,36 @@ def rank_and_cap_elements(
 
     q_tokens = set(_tokenize(query))
     q_stems = {t[:4] for t in q_tokens if len(t) >= 4}
+    has_web_content = any(el.in_web_area for el in elements)
 
     scored: list[tuple[float, int]] = []
     for i, el in enumerate(elements):
         score = 0.0
-        lbl_tokens = set(_tokenize(f"{el.label} {el.extra_text}"))
+        lbl_tokens = set(_tokenize(f"{el.label} {el.extra_text} {el.row_context}"))
         if q_tokens and lbl_tokens:
             exact_hits = len(q_tokens & lbl_tokens)
             stem_hits = len(q_stems & {t[:4] for t in lbl_tokens if len(t) >= 4})
             score += 4.0 * exact_hits + 1.5 * stem_hits
+        # On browsers/Electron apps with web content, prioritize actual page elements over toolbar/bookmarks
+        if has_web_content:
+            if el.in_web_area:
+                score += 3.0
+                if el.is_heading_link:
+                    score += 2.0
+                elif el.role == "AXLink":
+                    score += 1.2
+            elif el.role not in INPUT_ROLES and el.role not in ("AXTab", "AXTabButton"):
+                score -= 0.8
         if el.role in INPUT_ROLES:
             score += 2.2
-        elif el.role in ("AXButton", "AXSearchField", "AXSwitch", "AXCheckBox", "AXTab", "AXTabButton"):
+        elif el.role in TOGGLE_ROLES:
+            score += 2.0
+        elif el.role in ("AXButton", "AXSearchField", "AXTab", "AXTabButton"):
             score += 1.0
         if el.label:
             score += 0.6
+        elif el.role not in INPUT_ROLES and el.role not in TOGGLE_ROLES:
+            score -= 1.5
         if not el.enabled:
             score -= 0.8
         scored.append((score, i))
@@ -387,16 +404,26 @@ def serialize_screen_prefix(
     for slot_idx, orig_idx in enumerate(selected_indices):
         el = elements[orig_idx]
         eid = ELEMENT_IDS[slot_idx]
+        raw_val = (
+            values_map.get(orig_idx, "")
+            if values_map is not None
+            else getattr(el, "value", "")
+        )
+        raw_row = (
+            row_contexts.get(orig_idx, "")
+            if row_contexts is not None
+            else getattr(el, "row_context", "")
+        )
         sel = SerializedAXElement(
             element_id=eid,
             role_short=short_role_name(el.role, el.subrole),
             role=el.role,
             label=_clean_placeholder_str(el.label),
             extra_text=_clean_placeholder_str(el.extra_text),
-            value=_clean_placeholder_str(values_map.get(orig_idx, "")) if values_map else "",
+            value=_clean_placeholder_str(raw_val),
             enabled=el.enabled,
             frame_pt=el.frame_pt,
-            row_context=_clean_placeholder_str(row_contexts.get(orig_idx, "")) if row_contexts else "",
+            row_context=_clean_placeholder_str(raw_row),
             source_element=el,
         )
         serialized.append(sel)

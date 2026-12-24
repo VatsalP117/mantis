@@ -106,12 +106,17 @@ _ORDINAL_WORDS: dict[str, int] = {
 _ORDINAL_TARGET_RE = re.compile(
     r"^(?:click|open|select|press|go\s+to|switch\s+to)?\s*(?:on\s+)?(?:the\s+)?"
     r"(first|1st|top|second|2nd|third|3rd|fourth|4th|fifth|5th|sixth|6th|seventh|7th|eighth|8th|ninth|9th|tenth|10th|last)"
-    r"\s+(?:search\s+)?(link|result|tab|button|input|field|box|checkbox|item)s?$",
+    r"\s+(?:[a-z0-9-]+\s+){0,2}(link|result|tab|button|input|field|box|checkbox|item)s?$",
     re.IGNORECASE,
 )
 
 _LEADING_VERB_RE = re.compile(
-    r"^(?:please\s+|can\s+you\s+)?(?:click|tap|press|select|open|hit|focus|switch\s+to|go\s+to|toggle)\s+(?:on\s+)?(?:the\s+)?",
+    r"^(?:please\s+|can\s+you\s+)?(?:click|tap|press|select|open|hit|focus|switch\s+to|go\s+to|toggle|turn\s+(?:on|off)|enable|disable)\s+(?:on\s+)?(?:the\s+)?",
+    re.IGNORECASE,
+)
+
+_TOGGLE_VERB_START_RE = re.compile(
+    r"^(?:toggle|turn\s+(?:on|off)|switch\s+(?:on|off)|enable|disable)\b",
     re.IGNORECASE,
 )
 
@@ -130,6 +135,8 @@ class LiveAXElement:
     in_web_area: bool = False
     is_heading_link: bool = False
     enabled: bool = True
+    value: str = ""
+    row_context: str = ""
 
     @property
     def center_pt(self) -> tuple[float, float]:
@@ -604,7 +611,7 @@ def match_ax_element(
                 )
 
     # 4. General fuzzy label + role-aware matching across all visible interactive elements
-    role_hint: str | None = None
+    role_hint: str | None = "toggle" if _TOGGLE_VERB_START_RE.match(raw) else None
     query_for_match = low
     for suffix, hint in (
         ("button", "button"),
@@ -834,18 +841,142 @@ def _extract_element_text(element: Any, role: str) -> tuple[str, str, bool]:
     return primary[:160], extra[:160], has_child_heading
 
 
+def _extract_ax_value_str(element: Any, role: str) -> str:
+    """Extract normalized `AXValue` string for toggles (`1`/`0` -> `on`/`off`) and text inputs."""
+    if role not in TOGGLE_ROLES and role not in INPUT_ROLES:
+        return ""
+    raw = _ax_attr(element, "AXValue")
+    if raw is None:
+        return ""
+    if role in TOGGLE_ROLES:
+        if isinstance(raw, bool):
+            return "on" if raw else "off"
+        if isinstance(raw, (int, float)):
+            return "on" if int(raw) != 0 else "off"
+        s = str(raw).strip().lower()
+        if s in ("1", "true", "on", "yes", "checked"):
+            return "on"
+        if s in ("0", "false", "off", "no", "unchecked"):
+            return "off"
+        return s[:24]
+    return str(raw).strip()[:64]
+
+
+def enrich_and_deduplicate_live_elements(
+    elements: Sequence[LiveAXElement],
+    static_texts: Sequence[tuple[str, tuple[float, float, float, float]]] = (),
+) -> list[LiveAXElement]:
+    """Attach same-row static labels to unlabeled controls and deduplicate noisy window chrome.
+
+    Solves two universal macOS AX issues across SwiftUI (System Settings) and Chromium/Electron:
+    1. SwiftUI puts switch labels in a sibling `AXStaticText` next to an unlabeled `AXCheckBox`
+       on the same horizontal row (`|cy_text - cy_ctrl| <= 18pt`). Linking them turns an
+       unlabeled switch into e.g. `Bluetooth [checkbox:on]`.
+    2. Chromium exposes duplicated toolbar/bookmark buttons (4x 'New tab', 8x 'Close', 2x every
+       bookmark) that otherwise crowd out actual web page content (`AXWebArea`).
+    """
+    enriched: list[LiveAXElement] = []
+    seen_spatial: set[tuple[str, str, int, int, bool]] = set()
+    non_web_chrome_counts: dict[tuple[str, str], int] = {}
+
+    for el in elements:
+        label = el.label.strip()
+        row_ctx = el.row_context.strip()
+
+        # Link unlabeled controls (or numeric-only toggle labels like "0"/"1") to nearest same-row static text
+        needs_label = (not label) or (el.role in TOGGLE_ROLES and label in ("0", "1", "on", "off"))
+        if static_texts and (needs_label or not row_ctx):
+            ex, ey, ew, eh = el.frame_pt
+            ecx = ex + ew * 0.5
+            ecy = ey + eh * 0.5
+            best_text = ""
+            best_score = float("inf")
+            for txt, (tx, ty, tw, th) in static_texts:
+                clean_t = txt.strip()
+                if not clean_t or len(clean_t) > 90:
+                    continue
+                tcy = ty + th * 0.5
+                dy = abs(tcy - ecy)
+                if dy > max(18.0, eh * 0.85):
+                    continue
+                # Prefer text directly to the left of (or overlapping) the control on the same row
+                t_right = tx + tw
+                if t_right <= ecx + 16.0:
+                    dx = max(0.0, ex - t_right)
+                    if dx > 520.0:
+                        continue
+                    score = dy * 4.0 + dx
+                else:
+                    # Allow close right-side labels (e.g. checkbox before label) if within 48pt
+                    dx = max(0.0, tx - (ex + ew))
+                    if dx > 48.0:
+                        continue
+                    score = dy * 4.0 + dx + 25.0
+                if score < best_score:
+                    best_score = score
+                    best_text = clean_t
+
+            if best_text:
+                if needs_label:
+                    label = best_text
+                elif not row_ctx and best_text.lower() != label.lower():
+                    row_ctx = best_text
+
+        # Spatial dedup (exact same role + label + position, plus SwiftUI AXRow/AXCell duplicate wrapper)
+        fx, fy, _, _ = el.frame_pt
+        norm_role_group = "AXRowOrCell" if el.role in ("AXRow", "AXCell") else el.role
+        s_key = (norm_role_group, label.lower()[:48], int(round(fx / 8.0)), int(round(fy / 8.0)), el.in_web_area)
+        if s_key in seen_spatial:
+            continue
+        seen_spatial.add(s_key)
+
+        # Collapse repeated non-web window chrome/bookmark duplicates while preserving real web buttons & tabs
+        if (
+            not el.in_web_area
+            and label
+            and not _is_tab_element(el)
+            and el.role in ("AXButton", "AXPopUpButton", "AXMenuButton", "AXTextField", "AXComboBox")
+        ):
+            c_key = (el.role, label.lower()[:48])
+            cnt = non_web_chrome_counts.get(c_key, 0)
+            if cnt >= 1:
+                continue
+            non_web_chrome_counts[c_key] = cnt + 1
+
+        if label != el.label or row_ctx != el.row_context:
+            enriched.append(
+                LiveAXElement(
+                    role=el.role,
+                    subrole=el.subrole,
+                    label=label[:160],
+                    extra_text=el.extra_text,
+                    frame_pt=el.frame_pt,
+                    in_web_area=el.in_web_area,
+                    is_heading_link=el.is_heading_link,
+                    enabled=el.enabled,
+                    value=el.value,
+                    row_context=row_ctx[:80],
+                )
+            )
+        else:
+            enriched.append(el)
+
+    return enriched
+
+
 def capture_live_ax_elements(
     *,
     pid: int | None = None,
     app_name: str | None = None,
     max_nodes: int = 2400,
     max_depth: int = 28,
-    time_budget_ms: float = 220.0,
-) -> tuple[list[LiveAXElement], str | None, float]:
+    time_budget_ms: float = 950.0,
+    return_static_texts: bool = False,
+) -> tuple[Any, ...]:
     """Extract visible interactive AX elements from the frontmost (or specified) macOS app.
 
-    Returns:
-        `(elements, resolved_app_name, elapsed_ms)`
+    Reads `AXValue` on toggles/inputs, collects sibling `AXStaticText` for row-label linking
+    and screen Q&A context, and deduplicates noisy repeated window chrome.
     """
     t0 = time.perf_counter()
     try:
@@ -853,12 +984,12 @@ def capture_live_ax_elements(
         import ApplicationServices  # type: ignore[import-not-found]
 
         if not bool(ApplicationServices.AXIsProcessTrusted()):
-            return [], app_name, 0.0
+            return ([], app_name, 0.0, []) if return_static_texts else ([], app_name, 0.0)
 
         if pid is None:
             front = AppKit.NSWorkspace.sharedWorkspace().frontmostApplication()
             if front is None:
-                return [], app_name, 0.0
+                return ([], app_name, 0.0, []) if return_static_texts else ([], app_name, 0.0)
             pid = int(front.processIdentifier())
             app_name = str(front.localizedName() or app_name or "")
 
@@ -880,7 +1011,9 @@ def capture_live_ax_elements(
         budget_s = time_budget_ms / 1000.0
         queue: deque[tuple[Any, int, bool, bool]] = deque([(win, 0, False, False)])
         visited = 0
-        elements: list[LiveAXElement] = []
+        raw_elements: list[LiveAXElement] = []
+        static_entries: list[tuple[str, tuple[float, float, float, float]]] = []
+        static_texts_flat: list[str] = []
 
         while queue and visited < max_nodes and (time.perf_counter() - t0) < budget_s:
             el, depth, in_web, in_heading = queue.popleft()
@@ -892,6 +1025,16 @@ def capture_live_ax_elements(
             now_web = in_web or (role == "AXWebArea")
             now_heading = in_heading or (role == "AXHeading")
 
+            if role == "AXStaticText":
+                frame = _ax_frame_pt(el)
+                if frame is not None and _is_valid_visible_frame(frame, window_box=win_box):
+                    txt = str(_ax_attr(el, "AXValue") or _ax_attr(el, "AXTitle") or "").strip()
+                    if txt and len(txt) <= 120:
+                        static_entries.append((txt, frame))
+                        if txt not in static_texts_flat and len(static_texts_flat) < 40:
+                            static_texts_flat.append(txt)
+                continue
+
             if role in INTERACTIVE_ROLES:
                 frame = _ax_frame_pt(el)
                 if frame is not None and _is_valid_visible_frame(frame, window_box=win_box):
@@ -899,7 +1042,8 @@ def capture_live_ax_elements(
                     enabled_raw = _ax_attr(el, "AXEnabled")
                     enabled = True if enabled_raw is None else bool(enabled_raw)
                     label, extra, child_hdg = _extract_element_text(el, role)
-                    elements.append(
+                    val_str = _extract_ax_value_str(el, role)
+                    raw_elements.append(
                         LiveAXElement(
                             role=role,
                             subrole=subrole,
@@ -909,19 +1053,26 @@ def capture_live_ax_elements(
                             in_web_area=now_web,
                             is_heading_link=(role == "AXLink" and (now_heading or child_hdg)),
                             enabled=enabled,
+                            value=val_str,
                         )
                     )
 
-            if depth < max_depth and role != "AXStaticText":
+            if depth < max_depth:
                 kids = _ax_attr(el, "AXChildren")
                 if kids:
                     for k in kids:
                         queue.append((k, depth + 1, now_web, now_heading))
 
+        elements = enrich_and_deduplicate_live_elements(raw_elements, static_entries)
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        if return_static_texts:
+            return elements, app_name, elapsed_ms, static_texts_flat
         return elements, app_name, elapsed_ms
     except Exception:
-        return [], app_name, round((time.perf_counter() - t0) * 1000.0, 2)
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        if return_static_texts:
+            return [], app_name, elapsed_ms, []
+        return [], app_name, elapsed_ms
 
 
 def get_focused_ax_signature() -> tuple[str, str, str, tuple[float, float, float, float] | None] | None:
@@ -1251,6 +1402,7 @@ class LiveAXCache:
         self._el_app_name: str | None = None
         self._el_window_key: Any = None
         self._elements: list[LiveAXElement] = []
+        self._static_texts: list[str] = []
         self._el_captured_at: float = 0.0
         self._el_dirty: bool = True
 
@@ -1330,15 +1482,22 @@ class LiveAXCache:
                     True,
                 )
 
-        elements, out_name, _walk_ms = self._capture_elements_fn(
-            pid=resolved_pid, app_name=resolved_name
-        )
+        static_texts: list[str] = []
+        if self._capture_elements_fn is capture_live_ax_elements:
+            elements, out_name, _walk_ms, static_texts = capture_live_ax_elements(
+                pid=resolved_pid, app_name=resolved_name, return_static_texts=True
+            )
+        else:
+            elements, out_name, _walk_ms = self._capture_elements_fn(
+                pid=resolved_pid, app_name=resolved_name
+            )
         captured_now = self._clock()
         with self._lock:
             self._el_pid = resolved_pid
             self._el_app_name = out_name or resolved_name
             self._el_window_key = win_key
             self._elements = list(elements)
+            self._static_texts = list(static_texts)
             self._el_captured_at = captured_now
             self._el_dirty = False
             self.element_misses += 1
@@ -1348,6 +1507,10 @@ class LiveAXCache:
             round((time.perf_counter() - t0) * 1000.0, 3),
             False,
         )
+
+    def get_cached_static_texts(self) -> list[str]:
+        with self._lock:
+            return list(self._static_texts)
 
     def get_menu_items(
         self,
