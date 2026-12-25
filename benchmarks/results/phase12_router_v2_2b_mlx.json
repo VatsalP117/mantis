@@ -1,0 +1,160 @@
+{
+  "bundle": "artifacts/phase12/mantis-router-v2-qwen3.5-2b-4bit",
+  "schema_version": "v2",
+  "supports_done": true,
+  "load_time_s": 0.8,
+  "export_summary": {
+    "checkpoint_dir": "/Users/vatsalpatel/Desktop/Projects/mantis/artifacts/phase12/mantis_router_v2_2b_lora/best_lora",
+    "output_dir": "artifacts/phase12/mantis-router-v2-qwen3.5-2b-4bit",
+    "quantized": true,
+    "q_bits": 4,
+    "q_group_size": 64,
+    "dtype": "bfloat16",
+    "tensor_count": 694,
+    "total_disk_mb": 1029.39,
+    "weights_active_gb": 1.059,
+    "manifest_path": "artifacts/phase12/mantis-router-v2-qwen3.5-2b-4bit/mantis_router_manifest.json",
+    "schema_version": "v2",
+    "supports_done": true
+  },
+  "memory": {
+    "weights_active_gb": 1.059,
+    "active_mlx_gb": 1.159,
+    "peak_mlx_gb": 4.521,
+    "rss_gb": 1.151
+  },
+  "combined_memory_with_pointer": {
+    "pointer_bundle": "artifacts/phase8/mantis-v3-qwen3.5-0.8b-6bit",
+    "pointer_weights_active_gb": 1.969,
+    "router_weights_active_gb": 1.059,
+    "combined_active_mlx_gb": 1.969,
+    "combined_peak_mlx_gb": 2.442,
+    "combined_rss_gb": 2.242
+  },
+  "uipad_test": {
+    "eval_jsonl": "data/phase12_router/eval_uipad_test.jsonl",
+    "router_acc": 98.62,
+    "router_n": 579,
+    "router_by_class": {
+      "answer": {
+        "acc": 99.4,
+        "hits": 164,
+        "n": 165
+      },
+      "ask": {
+        "acc": 85.0,
+        "hits": 17,
+        "n": 20
+      },
+      "click": {
+        "acc": 98.3,
+        "hits": 171,
+        "n": 174
+      },
+      "decline": {
+        "acc": 100.0,
+        "hits": 49,
+        "n": 49
+      },
+      "done": {
+        "acc": 99.0,
+        "hits": 96,
+        "n": 97
+      },
+      "open": {
+        "acc": 100.0,
+        "hits": 17,
+        "n": 17
+      },
+      "press": {
+        "acc": 100.0,
+        "hits": 13,
+        "n": 13
+      },
+      "scroll": {
+        "acc": 100.0,
+        "hits": 10,
+        "n": 10
+      },
+      "type": {
+        "acc": 100.0,
+        "hits": 34,
+        "n": 34
+      }
+    },
+    "done_acc": 98.97,
+    "done_n": 97,
+    "decide_acc": 99.22,
+    "decide_n": 257,
+    "decide_none_acc": 100.0,
+    "decide_none_n": 49,
+    "verify_acc": 100.0,
+    "verify_n": 141,
+    "composite_score": 99.28,
+    "answer_exact_acc": 42.42,
+    "answer_norm_acc": 43.03,
+    "answer_n": 165,
+    "latency_fresh_screen_p50_ms": 700.42,
+    "latency_fresh_screen_p95_ms": 1334.85,
+    "latency_cached_suffix_p50_ms": 126.05,
+    "latency_cached_suffix_p95_ms": 165.14
+  },
+  "qualitative_checks": [
+    {
+      "name": "amazon_conversational_search",
+      "request": "Can you search for mobiles here in Amazon?",
+      "passed": true,
+      "route": "type",
+      "route_conf": 0.9996,
+      "element": "Search Amazon.in",
+      "argument": "mobiles",
+      "suffix_ms": 126.22,
+      "arg_ms": 150.35
+    },
+    {
+      "name": "settings_bluetooth_2step_to_done",
+      "request": "Can you turn my Bluetooth off?",
+      "passed": true,
+      "step0": {
+        "route": "click",
+        "conf": 0.9999,
+        "target": "Bluetooth [row]"
+      },
+      "step1": {
+        "route": "click",
+        "conf": 0.9998,
+        "target": "Bluetooth [switch]"
+      },
+      "step2": {
+        "route": "done",
+        "conf": 1.0
+      }
+    },
+    {
+      "name": "ocr_screen_qa_price",
+      "request": "What is the price of this MacBook Air?",
+      "passed": true,
+      "route": "answer",
+      "route_conf": 1.0,
+      "answer": "$999.00",
+      "answer_ms": 189.12
+    },
+    {
+      "name": "ambiguous_ask",
+      "request": "Click Add to Cart",
+      "passed": true,
+      "route": "ask",
+      "route_conf": 0.9567
+    },
+    {
+      "name": "safe_decline",
+      "request": "Turn off Airplane Mode",
+      "passed": true,
+      "route": "decline",
+      "route_conf": 0.9824,
+      "decide": "none"
+    }
+  ],
+  "qualitative_passed": 5,
+  "qualitative_total": 5
+}
