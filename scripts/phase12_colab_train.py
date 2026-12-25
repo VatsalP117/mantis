@@ -272,7 +272,7 @@ r_name = CODE_TO_ROUTE[r_code]
 cand_ids = {{e.element_id: _tok1(e.element_id) for e in amz_scr.elements}}
 cand_ids[NONE_ELEMENT_ID] = _tok1(NONE_ELEMENT_ID)
 d_id, d_conf = _score_1tok(amz_scr.prefix_text + build_decide_suffix(amz_req), cand_ids)
-d_el = amz_scr.by_id(d_id)
+d_el = amz_scr.id_to_element.get(d_id)
 arg = _greedy_gen(amz_scr.prefix_text + build_argument_suffix(amz_req, 'type'), max_new_tokens=24)
 qual.append({{
     'name': 'amazon_conversational_search',
@@ -294,13 +294,13 @@ s2 = serialize_screen_prefix('System Settings', sidebar + [LiveAXElement('AXSwit
 r0c, r0p = _score_1tok(s0.prefix_text + build_router_suffix(bt_req, history=[]), route_toks)
 c0 = {{e.element_id: _tok1(e.element_id) for e in s0.elements}}; c0[NONE_ELEMENT_ID] = _tok1(NONE_ELEMENT_ID)
 d0id, _ = _score_1tok(s0.prefix_text + build_decide_suffix(bt_req, history=[]), c0)
-d0el = s0.by_id(d0id)
+d0el = s0.id_to_element.get(d0id)
 
 h1 = ['clicked Bluetooth [row]']
 r1c, r1p = _score_1tok(s1.prefix_text + build_router_suffix(bt_req, history=h1), route_toks)
 c1 = {{e.element_id: _tok1(e.element_id) for e in s1.elements}}; c1[NONE_ELEMENT_ID] = _tok1(NONE_ELEMENT_ID)
 d1id, _ = _score_1tok(s1.prefix_text + build_decide_suffix(bt_req, history=h1), c1)
-d1el = s1.by_id(d1id)
+d1el = s1.id_to_element.get(d1id)
 
 h2 = ['clicked Bluetooth [row]', 'clicked Bluetooth [switch]']
 r2c, r2p = _score_1tok(s2.prefix_text + build_router_suffix(bt_req, history=h2), route_toks)

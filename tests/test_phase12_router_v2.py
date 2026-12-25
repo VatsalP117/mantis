@@ -575,9 +575,10 @@ def test_tiny_v2_lora_archive_to_mlx_parity_v1_compat_and_finalizer(tmp_path: Pa
 
     # Compare against PyTorch model with merged LoRA weights
     pt_model.eval()
+    pt_dev = next(pt_model.parameters()).device
     ids = tokenizer.encode(f"{sample.prefix}{sample.suffix}", add_special_tokens=False)
     with torch.no_grad():
-        pt_logits = pt_model(torch.tensor([ids])).logits[0, -1].float().numpy()
+        pt_logits = pt_model(torch.tensor([ids], device=pt_dev)).logits[0, -1].detach().cpu().float().numpy()
     vals = np.array([pt_logits[mlx_v2._route_tok_ids[c]] for c in ROUTE_CODES_V2], dtype=np.float64)
     vals -= vals.max()
     pt_probs = {c: float(e / np.exp(vals).sum()) for c, e in zip(ROUTE_CODES_V2, np.exp(vals))}
